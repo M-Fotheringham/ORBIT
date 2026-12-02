@@ -189,6 +189,8 @@ Select Phenotyping > Threshold Slider to set a fluorescence-intensity threshold 
 
 Select Phenotyping > Automated and click 'Auto Phenotype' to reproducibly generate training labels, train a random forest, and apply it to all loaded images. Feature selection and the positive-probability threshold can be adjusted before training. Click 'Edit' to review labels and threshold settings, then 'Re-Phenotype' to apply changes. 'Preview Phenotyping on Current FOV' uses the same training and refinement across all loaded images and displays the final predictions only for cells centered in the current field.
 
+Enable 'Quality control training labels' to review the initial training set and each refinement batch before fitting. Use Previous and Next to cycle through cells, then approve, relabel, or remove each example. 'Proceed' uses the displayed labels as-is, including examples you left unchanged. Reviewed runs can continue if fewer refinement candidates are available.
+
 Enter an intensity percentile from 0 to 100 beside either intensity slider. Threshold Slider calculates it from the current FOV. Automated Edit calculates it for the selected marker across **all loaded images**, using a background calibration that is reused when the images and marker stay the same. Automated phenotyping defaults to the 66th percentile.
 
 Small projects use every source pixel for calibration. Large projects estimate the pooled percentiles from a deterministic grid across each full-resolution image, with approximately one million pixels allocated in proportion to image area and at least one sample per image. Calibration ignores non-finite values. The separate **Threshold Slider** tool uses all finite pixels in the displayed field.

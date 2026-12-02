@@ -185,6 +185,8 @@ def select_automated_refinement_indices(
     fluorescence_tail_fraction: float = 0.10,
     excluded_indices: np.ndarray | None = None,
     random_seed: int | None = AUTOMATED_RANDOM_SEED,
+    *,
+    allow_partial: bool = False,
 ) -> dict[str, np.ndarray]:
     """Select deterministic low-confidence refinement training rows."""
     calls = np.asarray(predicted_positive, dtype=bool)
@@ -241,6 +243,10 @@ def select_automated_refinement_indices(
         low_fluorescence_order.size * fluorescence_tail_fraction
     ))
     low_fluorescence_pool = low_fluorescence_order[:low_tail_count]
+
+    if allow_partial:
+        positive_count = min(positive_count, high_fluorescence_pool.size)
+        negative_count = min(negative_count, low_fluorescence_pool.size)
 
     if high_fluorescence_pool.size < positive_count:
         raise ValueError(

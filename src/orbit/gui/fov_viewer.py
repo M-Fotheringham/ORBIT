@@ -1,5 +1,6 @@
 import json
 import traceback
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,7 @@ from orbit.gui.alien_assistant import AlienAssistantWidget
 from orbit.gui.napari_canvas import (
     DEFAULT_DISPLAY_COLOR, NAPARI_COLORMAPS, NapariImageCanvas,
 )
+from orbit.gui.training_label_review import TrainingLabelReviewDialog
 from orbit.models.random_forest import (
     DEFAULT_POSITIVE_PROBABILITY_THRESHOLD,
     MODEL_FORMAT,
@@ -666,7 +668,11 @@ def fov_cell_rows(centroids, rect):
     )
 
 
-class AutomatedPhenotypeWorker(QRunnable):
+class AutomatedPhenotypeSignals(ThresholdWorkerSignals):
+    review_requested = Signal(object)
+
+
+class AutomatedPhenotypeWorker:
     """Threshold, select training cells, fit, and apply a random forest."""
 
     def __init__(
@@ -684,8 +690,8 @@ class AutomatedPhenotypeWorker(QRunnable):
         random_seed,
         decision_threshold=DEFAULT_POSITIVE_PROBABILITY_THRESHOLD,
         preview_field=None,
+        review_training_labels=False,
     ):
-        super().__init__()
         self.image_states = image_states
         self.channel_name = channel_name
         self.intensity_threshold = intensity_threshold
@@ -699,360 +705,407 @@ class AutomatedPhenotypeWorker(QRunnable):
         self.random_seed = random_seed
         self.decision_threshold = float(decision_threshold)
         self.preview_field = preview_field
-        self.signals = ThresholdWorkerSignals()
+        self.review_training_labels = review_training_labels
+        self.signals = AutomatedPhenotypeSignals()
+        self._workflow = self._phenotype()
 
-    def run(self):
+    def run(self, reviewed_labels=None):
         try:
-            threshold_results = []
-            offsets = [0]
-            for state in self.image_states:
-                channel_names = list(state["img"].get_channel_names())
-                if self.channel_name not in channel_names:
-                    raise ValueError(
-                        f"{Path(state['image_path']).name} does not contain the "
-                        f"channel '{self.channel_name}'."
-                    )
-                channel = state["img"].get_channel(
-                    channel_names.index(self.channel_name)
-                )
-                centroids = state["centroid_cache"]
-                result = phenotype_cells_by_threshold(
-                    channel=channel,
-                    masks=state["segmentation_masks"],
-                    nuclear_masks=state.get("nuclear_masks"),
-                    cell_data=state["cell_data"],
-                    centroid_x=centroids["x"],
-                    centroid_y=centroids["y"],
-                    intensity_threshold=self.intensity_threshold,
-                    positive_pixel_fraction=self.positive_pixel_fraction,
-                    compartment=self.compartment,
-                    inward_buffer_pixels=self.inward_buffer_pixels,
-                )
-                result.update({
-                    "x": centroids["x"],
-                    "y": centroids["y"],
-                    "channel_name": self.channel_name,
-                    "intensity_threshold": self.intensity_threshold,
-                    "positive_pixel_fraction": self.positive_pixel_fraction,
-                    "compartment": self.compartment,
-                    "inward_buffer_pixels": self.inward_buffer_pixels,
-                })
-                threshold_results.append(result)
-                offsets.append(offsets[-1] + len(state["cell_data"]))
-
-            all_fractions = np.concatenate([
-                result["positive_fraction"] for result in threshold_results
-            ])
-            all_fluorescence = np.concatenate([
-                result["mean_intensity"] for result in threshold_results
-            ])
-            excluded_global = {
-                offsets[image_index] + int(row_index)
-                for image_index, row_index in self.excluded_rows
-            }
-            manual_global = []
-            for item in self.manual_training:
-                global_index = offsets[item["image_index"]] + item["row_index"]
-                manual_global.append((global_index, item["label"]))
-                excluded_global.add(global_index)
-
-            manual_positive = sum(
-                label == "positive" for _, label in manual_global
-            )
-            manual_negative = sum(
-                label == "negative" for _, label in manual_global
-            )
-            requested_positive = max(
-                AUTOMATED_POSITIVE_TRAINING_COUNT - manual_positive, 0
-            )
-            requested_negative = max(
-                AUTOMATED_NEGATIVE_TRAINING_COUNT - manual_negative, 0
-            )
-            requested_low_negative = int(round(
-                requested_negative
-                * AUTOMATED_LOW_NEGATIVE_TRAINING_COUNT
-                / AUTOMATED_NEGATIVE_TRAINING_COUNT
-            ))
-            requested_low_negative = min(
-                requested_low_negative,
-                AUTOMATED_LOW_NEGATIVE_TRAINING_COUNT,
-            )
-            requested_mid_negative = (
-                requested_negative - requested_low_negative
-            )
-            selected = select_automated_training_indices(
-                all_fractions,
-                positive_pixel_fraction=self.positive_pixel_fraction,
-                low_negative_count=requested_low_negative,
-                mid_negative_count=requested_mid_negative,
-                positive_count=requested_positive,
-                top_positive_fraction=AUTOMATED_TOP_POSITIVE_FRACTION,
-                fluorescence_values=all_fluorescence,
-                excluded_indices=np.asarray(sorted(excluded_global), dtype=np.int64),
-                random_seed=self.random_seed,
-            )
-
-            image_for_global = np.concatenate([
-                np.full(len(state["cell_data"]), image_index, dtype=np.int64)
-                for image_index, state in enumerate(self.image_states)
-            ])
-            row_for_global = np.concatenate([
-                np.arange(len(state["cell_data"]), dtype=np.int64)
-                for state in self.image_states
-            ])
-            auto_annotations = [dict() for _ in self.image_states]
-            training_references = list(manual_global)
-
-            def add_automated_annotations(label, global_indices):
-                for global_index in global_indices:
-                    global_index = int(global_index)
-                    image_index = int(image_for_global[global_index])
-                    row_index = int(row_for_global[global_index])
-                    threshold_result = threshold_results[image_index]
-                    cell_id = str(int(threshold_result["mask_label"][row_index]))
-                    auto_annotations[image_index][cell_id] = {
-                        "cell_id": cell_id,
-                        "label": label,
-                        "centroid_x": float(threshold_result["x"][row_index]),
-                        "centroid_y": float(threshold_result["y"][row_index]),
-                        "row_index": row_index,
-                        "source": "automated",
-                    }
-                    training_references.append((global_index, label))
-
-            for label, global_indices in (
-                ("negative", selected["negative"]),
-                ("positive", selected["positive"]),
-            ):
-                add_automated_annotations(label, global_indices)
-
-            def fit_automated_model(references):
-                rows = []
-                targets = []
-                for global_index, label in references:
-                    image_index = int(image_for_global[global_index])
-                    row_index = int(row_for_global[global_index])
-                    rows.append(
-                        self.image_states[image_index]["cell_data"].iloc[
-                            row_index
-                        ][self.feature_columns]
-                    )
-                    targets.append(1 if label == "positive" else 0)
-                if set(targets) != {0, 1}:
-                    raise ValueError(
-                        "Automated phenotyping requires both positive and "
-                        "negative training cells."
-                    )
-
-                training_data = pd.DataFrame(
-                    rows, columns=self.feature_columns
-                )
-                pipeline, usable_features = fit_random_forest(
-                    training_data=training_data,
-                    targets=targets,
-                    feature_columns=self.feature_columns,
-                    random_seed=self.random_seed,
-                )
-                return pipeline, usable_features, targets
-
-            # First fit: the original balanced 25-positive/25-negative set.
-            initial_pipeline, initial_features, _ = fit_automated_model(
-                training_references
-            )
-            initial_calls = []
-            initial_positive_probabilities = []
-            for state in self.image_states:
-                measurements = state["cell_data"][initial_features].apply(
-                    pd.to_numeric, errors="coerce"
-                )
-                calls, probabilities = model_calls_and_positive_probabilities(
-                    initial_pipeline, measurements,
-                    positive_probability_threshold=self.decision_threshold,
-                )
-                initial_calls.append(calls)
-                initial_positive_probabilities.append(probabilities)
-
-            first_refinement_excluded = excluded_global | {
-                int(global_index) for global_index, _ in training_references
-            }
-            first_refinement_seed = random_seed_for_stage(
-                1, self.random_seed
-            )
-            first_refinement = select_automated_refinement_indices(
-                predicted_positive=np.concatenate(initial_calls),
-                positive_probabilities=np.concatenate(
-                    initial_positive_probabilities
-                ),
-                fluorescence_values=all_fluorescence,
-                positive_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
-                negative_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
-                maximum_call_probability=(
-                    AUTOMATED_REFINEMENT_MAX_CALL_PROBABILITY
-                ),
-                fluorescence_tail_fraction=(
-                    AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
-                ),
-                excluded_indices=np.asarray(
-                    sorted(first_refinement_excluded), dtype=np.int64
-                ),
-                random_seed=first_refinement_seed,
-            )
-            # High-fluorescence uncertain negatives teach the positive class;
-            # low-fluorescence uncertain positives teach the negative class.
-            add_automated_annotations(
-                "positive", first_refinement["positive"]
-            )
-            add_automated_annotations(
-                "negative", first_refinement["negative"]
-            )
-
-            # Second fit: retrain with 30 examples per class, then identify a
-            # second set of harder examples using a stricter 55% confidence.
-            second_pipeline, second_features, _ = fit_automated_model(
-                training_references
-            )
-            second_calls = []
-            second_positive_probabilities = []
-            for state in self.image_states:
-                measurements = state["cell_data"][second_features].apply(
-                    pd.to_numeric, errors="coerce"
-                )
-                calls, probabilities = model_calls_and_positive_probabilities(
-                    second_pipeline, measurements,
-                    positive_probability_threshold=self.decision_threshold,
-                )
-                second_calls.append(calls)
-                second_positive_probabilities.append(probabilities)
-
-            second_refinement_excluded = excluded_global | {
-                int(global_index) for global_index, _ in training_references
-            }
-            second_refinement_seed = random_seed_for_stage(
-                2, self.random_seed
-            )
-            second_refinement = select_automated_refinement_indices(
-                predicted_positive=np.concatenate(second_calls),
-                positive_probabilities=np.concatenate(
-                    second_positive_probabilities
-                ),
-                fluorescence_values=all_fluorescence,
-                positive_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
-                negative_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
-                maximum_call_probability=(
-                    AUTOMATED_SECOND_REFINEMENT_MAX_CALL_PROBABILITY
-                ),
-                fluorescence_tail_fraction=(
-                    AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
-                ),
-                excluded_indices=np.asarray(
-                    sorted(second_refinement_excluded), dtype=np.int64
-                ),
-                random_seed=second_refinement_seed,
-            )
-            add_automated_annotations(
-                "positive", second_refinement["positive"]
-            )
-            add_automated_annotations(
-                "negative", second_refinement["negative"]
-            )
-
-            # Third and final fit: train from scratch on 35 examples per class.
-            pipeline, usable_features, targets = fit_automated_model(
-                training_references
-            )
-            model_bundle = {
-                "format": MODEL_FORMAT,
-                "version": MODEL_VERSION,
-                "phenotype_name": self.phenotype_name,
-                "feature_columns": usable_features,
-                "algorithm": RANDOM_FOREST_ALGORITHM,
-                "training_samples": len(targets),
-                "decision_threshold": self.decision_threshold,
-                "feature_selection": "user",
-                "pipeline": pipeline,
-                "automated": {
-                    "channel_name": self.channel_name,
-                    "intensity_threshold": self.intensity_threshold,
-                    "intensity_threshold_scope": "all_loaded_images",
-                    "positive_pixel_fraction": self.positive_pixel_fraction,
-                    "compartment": self.compartment,
-                    "inward_buffer_pixels": self.inward_buffer_pixels,
-                    "negative_low_fluorescence_fraction": 0.50,
-                    "negative_mid_fluorescence_range": [0.51, 0.80],
-                    "top_positive_fraction": AUTOMATED_TOP_POSITIVE_FRACTION,
-                    "refinement_max_call_probability": (
-                        AUTOMATED_REFINEMENT_MAX_CALL_PROBABILITY
-                    ),
-                    "refinement_fluorescence_tail_fraction": (
-                        AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
-                    ),
-                    "refinement_positive_count": len(
-                        first_refinement["positive"]
-                    ),
-                    "refinement_negative_count": len(
-                        first_refinement["negative"]
-                    ),
-                    "second_refinement_max_call_probability": (
-                        AUTOMATED_SECOND_REFINEMENT_MAX_CALL_PROBABILITY
-                    ),
-                    "second_refinement_positive_count": len(
-                        second_refinement["positive"]
-                    ),
-                    "second_refinement_negative_count": len(
-                        second_refinement["negative"]
-                    ),
-                    "random_seed": self.random_seed,
-                },
-            }
-
-            def predict_cells(state, rows=slice(None)):
-                measurements = state["cell_data"].iloc[rows][usable_features]
-                calls, probabilities = model_calls_and_positive_probabilities(
-                    pipeline, measurements,
-                    positive_probability_threshold=self.decision_threshold,
-                )
-                centroids = state["centroid_cache"]
-                return {
-                    "x": centroids["x"][rows],
-                    "y": centroids["y"][rows],
-                    "positive": calls,
-                    "positive_probability": probabilities,
-                }
-
-            if self.preview_field is not None:
-                image_index, rect = self.preview_field
-                state = self.image_states[image_index]
-                rows = fov_cell_rows(state["centroid_cache"], rect)
-                self.signals.finished.emit({
-                    "preview_field": self.preview_field,
-                    "predictions": {**predict_cells(state, rows), "row_indices": rows},
-                    "phenotype_name": self.phenotype_name,
-                    "training_samples": len(targets),
-                })
-                return
-
-            self.signals.finished.emit({
-                "threshold_results": threshold_results,
-                "auto_annotations": auto_annotations,
-                "model_bundle": model_bundle,
-                "model_predictions": [
-                    predict_cells(state) for state in self.image_states
-                ],
-                "automatic_positive_count": (
-                    len(selected["positive"])
-                    + len(first_refinement["positive"])
-                    + len(second_refinement["positive"])
-                ),
-                "automatic_negative_count": (
-                    len(selected["negative"])
-                    + len(first_refinement["negative"])
-                    + len(second_refinement["negative"])
-                ),
-                "manual_positive_count": manual_positive,
-                "manual_negative_count": manual_negative,
-            })
+            request = self._workflow.send(reviewed_labels)
+        except StopIteration as completed:
+            self.signals.finished.emit(completed.value)
         except Exception:
             self.signals.error.emit(traceback.format_exc())
+        else:
+            self.signals.review_requested.emit(request)
+
+    def cancel_review(self):
+        self._workflow.close()
+
+    def _phenotype(self):
+        threshold_results = []
+        offsets = [0]
+        for state in self.image_states:
+            channel_names = list(state["img"].get_channel_names())
+            if self.channel_name not in channel_names:
+                raise ValueError(
+                    f"{Path(state['image_path']).name} does not contain the "
+                    f"channel '{self.channel_name}'."
+                )
+            channel = state["img"].get_channel(
+                channel_names.index(self.channel_name)
+            )
+            centroids = state["centroid_cache"]
+            result = phenotype_cells_by_threshold(
+                channel=channel,
+                masks=state["segmentation_masks"],
+                nuclear_masks=state.get("nuclear_masks"),
+                cell_data=state["cell_data"],
+                centroid_x=centroids["x"],
+                centroid_y=centroids["y"],
+                intensity_threshold=self.intensity_threshold,
+                positive_pixel_fraction=self.positive_pixel_fraction,
+                compartment=self.compartment,
+                inward_buffer_pixels=self.inward_buffer_pixels,
+            )
+            result.update({
+                "x": centroids["x"],
+                "y": centroids["y"],
+                "channel_name": self.channel_name,
+                "intensity_threshold": self.intensity_threshold,
+                "positive_pixel_fraction": self.positive_pixel_fraction,
+                "compartment": self.compartment,
+                "inward_buffer_pixels": self.inward_buffer_pixels,
+            })
+            threshold_results.append(result)
+            offsets.append(offsets[-1] + len(state["cell_data"]))
+
+        all_fractions = np.concatenate([
+            result["positive_fraction"] for result in threshold_results
+        ])
+        all_fluorescence = np.concatenate([
+            result["mean_intensity"] for result in threshold_results
+        ])
+        excluded_global = {
+            offsets[image_index] + int(row_index)
+            for image_index, row_index in self.excluded_rows
+        }
+        manual_global = {}
+        for item in self.manual_training:
+            global_index = offsets[item["image_index"]] + item["row_index"]
+            manual_global[global_index] = item
+            excluded_global.add(global_index)
+
+        manual_positive = sum(
+            item["label"] == "positive" for item in manual_global.values()
+        )
+        manual_negative = len(manual_global) - manual_positive
+
+        requested_positive = max(
+            AUTOMATED_POSITIVE_TRAINING_COUNT - manual_positive, 0
+        )
+        requested_negative = max(
+            AUTOMATED_NEGATIVE_TRAINING_COUNT - manual_negative, 0
+        )
+        requested_low_negative = int(round(
+            requested_negative
+            * AUTOMATED_LOW_NEGATIVE_TRAINING_COUNT
+            / AUTOMATED_NEGATIVE_TRAINING_COUNT
+        ))
+        requested_low_negative = min(
+            requested_low_negative,
+            AUTOMATED_LOW_NEGATIVE_TRAINING_COUNT,
+        )
+        requested_mid_negative = (
+            requested_negative - requested_low_negative
+        )
+        selected = select_automated_training_indices(
+            all_fractions,
+            positive_pixel_fraction=self.positive_pixel_fraction,
+            low_negative_count=requested_low_negative,
+            mid_negative_count=requested_mid_negative,
+            positive_count=requested_positive,
+            top_positive_fraction=AUTOMATED_TOP_POSITIVE_FRACTION,
+            fluorescence_values=all_fluorescence,
+            excluded_indices=np.asarray(sorted(excluded_global), dtype=np.int64),
+            random_seed=self.random_seed,
+        )
+
+        image_for_global = np.concatenate([
+            np.full(len(state["cell_data"]), image_index, dtype=np.int64)
+            for image_index, state in enumerate(self.image_states)
+        ])
+        row_for_global = np.concatenate([
+            np.arange(len(state["cell_data"]), dtype=np.int64)
+            for state in self.image_states
+        ])
+        auto_annotations = [dict() for _ in self.image_states]
+        review_removals = [dict() for _ in self.image_states]
+        training_references = []
+
+        def add_training_stage(stage, selection, negative_first=False):
+            candidates = []
+            if stage == 0:
+                candidates.extend(
+                    (index, item["label"]) for index, item in manual_global.items()
+                )
+            classes = (
+                ("negative", "positive") if negative_first else ("positive", "negative")
+            )
+            candidates.extend(
+                (int(index), label)
+                for label in classes
+                for index in selection[label]
+            )
+
+            def annotation(global_index, label):
+                image_index = int(image_for_global[global_index])
+                row_index = int(row_for_global[global_index])
+                result = threshold_results[image_index]
+                manual = manual_global.get(global_index)
+                cell_id = (
+                    manual.get("cell_id") if manual is not None else None
+                ) or str(int(result["mask_label"][row_index]))
+                return image_index, {
+                    "cell_id": cell_id,
+                    "label": label,
+                    "centroid_x": float(result["x"][row_index]),
+                    "centroid_y": float(result["y"][row_index]),
+                    "row_index": row_index,
+                    "source": "automated" if manual is None else "manual",
+                }
+
+            labels = [label for _, label in candidates]
+            if self.review_training_labels and candidates:
+                review_cells = []
+                for global_index, label in candidates:
+                    image_index, cell = annotation(global_index, label)
+                    row_index = cell["row_index"]
+                    result = threshold_results[image_index]
+                    review_cells.append({
+                        **cell,
+                        "image_index": image_index,
+                        "mask_label": int(result["mask_label"][row_index]),
+                        "positive_fraction": float(all_fractions[global_index]),
+                        "mean_intensity": float(all_fluorescence[global_index]),
+                    })
+                labels = yield {
+                    "stage": stage,
+                    "cells": review_cells,
+                    "intensity_threshold": self.intensity_threshold,
+                    "previous_positives": sum(
+                        label == "positive" for _, label in training_references
+                    ),
+                    "previous_total": len(training_references),
+                }
+                if len(labels) != len(candidates) or any(
+                    label not in ("positive", "negative", None) for label in labels
+                ):
+                    raise ValueError("Training-label review returned invalid labels.")
+
+            counts = {"positive": 0, "negative": 0}
+            for (global_index, original_label), label in zip(candidates, labels):
+                if label is None:
+                    excluded_global.add(global_index)
+                    image_index, cell = annotation(global_index, original_label)
+                    review_removals[image_index][cell["cell_id"]] = cell["row_index"]
+                    continue
+
+                training_references.append((global_index, label))
+                counts[label] += 1
+                if global_index in manual_global and label == original_label:
+                    continue
+                image_index, cell = annotation(global_index, label)
+                if label != original_label:
+                    cell["source"] = "manual"
+                auto_annotations[image_index][cell["cell_id"]] = cell
+            return counts
+
+        yield from add_training_stage(0, selected, negative_first=True)
+
+        def fit_automated_model(references):
+            rows = []
+            targets = []
+            for global_index, label in references:
+                image_index = int(image_for_global[global_index])
+                row_index = int(row_for_global[global_index])
+                rows.append(
+                    self.image_states[image_index]["cell_data"].iloc[
+                        row_index
+                    ][self.feature_columns]
+                )
+                targets.append(1 if label == "positive" else 0)
+            if set(targets) != {0, 1}:
+                raise ValueError(
+                    "Automated phenotyping requires both positive and "
+                    "negative training cells."
+                )
+
+            training_data = pd.DataFrame(
+                rows, columns=self.feature_columns
+            )
+            pipeline, usable_features = fit_random_forest(
+                training_data=training_data,
+                targets=targets,
+                feature_columns=self.feature_columns,
+                random_seed=self.random_seed,
+            )
+            return pipeline, usable_features, targets
+
+        # Fit the initial set before selecting the first refinement batch.
+        initial_pipeline, initial_features, _ = fit_automated_model(
+            training_references
+        )
+        initial_calls = []
+        initial_positive_probabilities = []
+        for state in self.image_states:
+            measurements = state["cell_data"][initial_features].apply(
+                pd.to_numeric, errors="coerce"
+            )
+            calls, probabilities = model_calls_and_positive_probabilities(
+                initial_pipeline, measurements,
+                positive_probability_threshold=self.decision_threshold,
+            )
+            initial_calls.append(calls)
+            initial_positive_probabilities.append(probabilities)
+
+        first_refinement_excluded = excluded_global | {
+            int(global_index) for global_index, _ in training_references
+        }
+        first_refinement_seed = random_seed_for_stage(
+            1, self.random_seed
+        )
+        first_refinement = select_automated_refinement_indices(
+            predicted_positive=np.concatenate(initial_calls),
+            positive_probabilities=np.concatenate(
+                initial_positive_probabilities
+            ),
+            fluorescence_values=all_fluorescence,
+            positive_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
+            negative_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
+            maximum_call_probability=(
+                AUTOMATED_REFINEMENT_MAX_CALL_PROBABILITY
+            ),
+            fluorescence_tail_fraction=(
+                AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
+            ),
+            excluded_indices=np.asarray(
+                sorted(first_refinement_excluded), dtype=np.int64
+            ),
+            random_seed=first_refinement_seed,
+            allow_partial=self.review_training_labels,
+        )
+        first_counts = yield from add_training_stage(1, first_refinement)
+
+        second_pipeline, second_features, _ = fit_automated_model(
+            training_references
+        )
+        second_calls = []
+        second_positive_probabilities = []
+        for state in self.image_states:
+            measurements = state["cell_data"][second_features].apply(
+                pd.to_numeric, errors="coerce"
+            )
+            calls, probabilities = model_calls_and_positive_probabilities(
+                second_pipeline, measurements,
+                positive_probability_threshold=self.decision_threshold,
+            )
+            second_calls.append(calls)
+            second_positive_probabilities.append(probabilities)
+
+        second_refinement_excluded = excluded_global | {
+            int(global_index) for global_index, _ in training_references
+        }
+        second_refinement_seed = random_seed_for_stage(
+            2, self.random_seed
+        )
+        second_refinement = select_automated_refinement_indices(
+            predicted_positive=np.concatenate(second_calls),
+            positive_probabilities=np.concatenate(
+                second_positive_probabilities
+            ),
+            fluorescence_values=all_fluorescence,
+            positive_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
+            negative_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
+            maximum_call_probability=(
+                AUTOMATED_SECOND_REFINEMENT_MAX_CALL_PROBABILITY
+            ),
+            fluorescence_tail_fraction=(
+                AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
+            ),
+            excluded_indices=np.asarray(
+                sorted(second_refinement_excluded), dtype=np.int64
+            ),
+            random_seed=second_refinement_seed,
+            allow_partial=self.review_training_labels,
+        )
+        second_counts = yield from add_training_stage(2, second_refinement)
+
+        pipeline, usable_features, targets = fit_automated_model(
+            training_references
+        )
+        model_bundle = {
+            "format": MODEL_FORMAT,
+            "version": MODEL_VERSION,
+            "phenotype_name": self.phenotype_name,
+            "feature_columns": usable_features,
+            "algorithm": RANDOM_FOREST_ALGORITHM,
+            "training_samples": len(targets),
+            "decision_threshold": self.decision_threshold,
+            "feature_selection": "user",
+            "pipeline": pipeline,
+            "automated": {
+                "channel_name": self.channel_name,
+                "intensity_threshold": self.intensity_threshold,
+                "intensity_threshold_scope": "all_loaded_images",
+                "positive_pixel_fraction": self.positive_pixel_fraction,
+                "compartment": self.compartment,
+                "inward_buffer_pixels": self.inward_buffer_pixels,
+                "negative_low_fluorescence_fraction": 0.50,
+                "negative_mid_fluorescence_range": [0.51, 0.80],
+                "top_positive_fraction": AUTOMATED_TOP_POSITIVE_FRACTION,
+                "refinement_max_call_probability": (
+                    AUTOMATED_REFINEMENT_MAX_CALL_PROBABILITY
+                ),
+                "refinement_fluorescence_tail_fraction": (
+                    AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
+                ),
+                "refinement_positive_count": first_counts["positive"],
+                "refinement_negative_count": first_counts["negative"],
+                "second_refinement_max_call_probability": (
+                    AUTOMATED_SECOND_REFINEMENT_MAX_CALL_PROBABILITY
+                ),
+                "second_refinement_positive_count": second_counts["positive"],
+                "second_refinement_negative_count": second_counts["negative"],
+                "random_seed": self.random_seed,
+            },
+        }
+
+        def predict_cells(state, rows=slice(None)):
+            measurements = state["cell_data"].iloc[rows][usable_features]
+            calls, probabilities = model_calls_and_positive_probabilities(
+                pipeline, measurements,
+                positive_probability_threshold=self.decision_threshold,
+            )
+            centroids = state["centroid_cache"]
+            return {
+                "x": centroids["x"][rows],
+                "y": centroids["y"][rows],
+                "positive": calls,
+                "positive_probability": probabilities,
+            }
+
+        if self.preview_field is not None:
+            image_index, rect = self.preview_field
+            state = self.image_states[image_index]
+            rows = fov_cell_rows(state["centroid_cache"], rect)
+            return {
+                "preview_field": self.preview_field,
+                "predictions": {**predict_cells(state, rows), "row_indices": rows},
+                "phenotype_name": self.phenotype_name,
+                "training_samples": len(targets),
+            }
+
+        automatic_counts = {"positive": 0, "negative": 0}
+        for annotations in auto_annotations:
+            for cell in annotations.values():
+                if cell["source"] == "automated":
+                    automatic_counts[cell["label"]] += 1
+        total_positives = sum(targets)
+
+        return {
+            "threshold_results": threshold_results,
+            "auto_annotations": auto_annotations,
+            "review_removals": review_removals,
+            "model_bundle": model_bundle,
+            "model_predictions": [
+                predict_cells(state) for state in self.image_states
+            ],
+            "automatic_positive_count": automatic_counts["positive"],
+            "automatic_negative_count": automatic_counts["negative"],
+            "manual_positive_count": total_positives - automatic_counts["positive"],
+            "manual_negative_count": len(targets) - total_positives - automatic_counts["negative"],
+        }
 
 
 class OrbitFOVViewer(QWidget):
@@ -1548,6 +1601,8 @@ class OrbitFOVViewer(QWidget):
             reset_annotations=True
         )
         automated_default_layout.addWidget(self.automated_preview_button)
+        self.automated_review_checkbox = QCheckBox("Quality control training labels")
+        automated_default_layout.addWidget(self.automated_review_checkbox)
         automated_default_layout.addWidget(self.automated_status_label)
         automated_default_layout.addWidget(
             self.automated_default_feature_selection_button
@@ -1792,6 +1847,14 @@ class OrbitFOVViewer(QWidget):
             reset_annotations=False
         )
         automated_edit_model_layout.addWidget(self.automated_edit_preview_button)
+        self.automated_edit_review_checkbox = QCheckBox("Quality control training labels")
+        self.automated_review_checkbox.toggled.connect(
+            self.automated_edit_review_checkbox.setChecked
+        )
+        self.automated_edit_review_checkbox.toggled.connect(
+            self.automated_review_checkbox.setChecked
+        )
+        automated_edit_model_layout.addWidget(self.automated_edit_review_checkbox)
         automated_edit_model_panel.setLayout(automated_edit_model_layout)
 
         automated_edit_content = QWidget()
@@ -4200,6 +4263,7 @@ class OrbitFOVViewer(QWidget):
         )
         if (
             not can_label
+            or self.is_loading
             or self.current_fov is None
             or self.segmentation_masks is None
         ):
@@ -4945,6 +5009,7 @@ class OrbitFOVViewer(QWidget):
                 manual_training.append({
                     "image_index": image_index,
                     "row_index": int(row_index),
+                    "cell_id": annotation["cell_id"],
                     "label": annotation["label"],
                 })
         return manual_training
@@ -4995,8 +5060,9 @@ class OrbitFOVViewer(QWidget):
             )
             return
 
+        review_training_labels = self.automated_review_checkbox.isChecked()
         if reset_annotations:
-            if not preview:
+            if not preview and not review_training_labels:
                 self._set_automated_threshold_defaults()
             percentile = (
                 100 * AUTOMATED_INTENSITY_SLIDER_VALUE
@@ -5036,7 +5102,7 @@ class OrbitFOVViewer(QWidget):
                 self._cell_centroid_cache(state)
             manual_training = (
                 [] if reset_annotations else self._automated_manual_training(
-                    update_annotations=not preview
+                    update_annotations=not preview and not review_training_labels
                 )
             )
             excluded_rows = (
@@ -5085,11 +5151,45 @@ class OrbitFOVViewer(QWidget):
                 self.automated_probability_slider.value() / 100.0
             ),
             preview_field=preview_field,
+            review_training_labels=review_training_labels,
         )
+        worker.signals.review_requested.connect(self.on_automated_training_review_requested)
         worker.signals.finished.connect(self.on_automated_phenotyping_finished)
         worker.signals.error.connect(self.on_automated_phenotyping_error)
         self.automated_worker = worker
-        self.thread_pool.start(worker)
+        self.thread_pool.start(QRunnable.create(worker.run))
+
+    def on_automated_training_review_requested(self, request):
+        worker = self.automated_worker
+        if worker is None:
+            return
+        try:
+            samples = self.automated_threshold_calibrations[self._automated_threshold_key()]
+            low, high = float(samples[0]), intensity_at_percentile(samples, 99.9)
+            display_range = low, high if high > low else float(samples[-1])
+            dialog = TrainingLabelReviewDialog(
+                worker.image_states, worker.channel_name, request, display_range, parent=self
+            )
+            try:
+                accepted = dialog.exec() == QDialog.Accepted
+                labels = tuple(dialog.labels)
+            finally:
+                dialog.deleteLater()
+            if accepted:
+                self.thread_pool.start(QRunnable.create(partial(worker.run, labels)))
+                return
+        except Exception:
+            worker.cancel_review()
+            self.on_automated_phenotyping_error(traceback.format_exc())
+            return
+
+        worker.cancel_review()
+        self.automated_worker = None
+        message = "Training-label review cancelled."
+        if worker.preview_field is None:
+            self.automated_status_label.setText(message)
+            self.automated_edit_status_label.setText(message)
+        self.set_loading(False, message)
 
     def on_automated_phenotyping_finished(self, result):
         try:
@@ -5114,7 +5214,10 @@ class OrbitFOVViewer(QWidget):
                 raise ValueError(
                     "Automated results did not match the loaded image count."
                 )
+            if self.automated_reset_annotations and self.automated_worker.review_training_labels:
+                self._set_automated_threshold_defaults()
             for image_index, state in enumerate(self.loaded_images):
+                removals = result["review_removals"][image_index]
                 if self.automated_reset_annotations:
                     state["annotations"] = {}
                     state["automated_exclusions"] = set()
@@ -5123,7 +5226,9 @@ class OrbitFOVViewer(QWidget):
                         cell_id: annotation
                         for cell_id, annotation in state["annotations"].items()
                         if annotation.get("source") != "automated"
+                        and cell_id not in removals
                     }
+                state.setdefault("automated_exclusions", set()).update(removals.values())
                 state["annotations"].update(
                     result["auto_annotations"][image_index]
                 )
@@ -5247,6 +5352,8 @@ class OrbitFOVViewer(QWidget):
             widget.setEnabled(editable)
         self.automated_intensity_input.setEnabled(editable and ready)
         self.automated_probability_slider.setEnabled(not self.is_loading)
+        self.automated_review_checkbox.setEnabled(not self.is_loading)
+        self.automated_edit_review_checkbox.setEnabled(editable)
         self.automated_default_feature_selection_button.setEnabled(
             all_have_segmentation and not self.is_loading
         )
@@ -5798,6 +5905,8 @@ class OrbitFOVViewer(QWidget):
             QMessageBox.warning(self, "Could not import model", str(error))
 
     def new_project(self):
+        if self.automated_worker is not None:
+            return
         if self.loaded_images:
             choice = QMessageBox.question(
                 self,
@@ -5904,6 +6013,7 @@ class OrbitFOVViewer(QWidget):
             "Edit labels or thresholds."
         )
         self.automated_panel_stack.setCurrentIndex(0)
+        self.automated_review_checkbox.setChecked(False)
         for slider, value in (
             (self.automated_intensity_slider, AUTOMATED_INTENSITY_SLIDER_VALUE),
             (self.automated_percent_slider, AUTOMATED_POSITIVE_PIXEL_PERCENT),
@@ -6009,6 +6119,7 @@ class OrbitFOVViewer(QWidget):
                 "show_nuclear_segmentation": self.nuclear_segmentation_checkbox.isChecked(),
                 "show_overview": self.overview_checkbox.isChecked(),
                 "tool": self.active_tool,
+                "quality_control_training_labels": self.automated_review_checkbox.isChecked(),
                 "segmenting": {
                     "tool": "cellpose_sam",
                     "markers": self.selected_cellpose_markers(),
@@ -6217,6 +6328,8 @@ class OrbitFOVViewer(QWidget):
         return selected
 
     def open_project(self):
+        if self.automated_worker is not None:
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Open ORBIT project", "", "ORBIT project (*.orbit.json *.json)"
         )
@@ -6447,6 +6560,9 @@ class OrbitFOVViewer(QWidget):
                 # Older project files used "Gray" for the same colormap.
                 color = DEFAULT_DISPLAY_COLOR
             self.color_dropdown.setCurrentText(color)
+            self.automated_review_checkbox.setChecked(
+                viewer.get("quality_control_training_labels", False)
+            )
             self.dapi_checkbox.setChecked(viewer.get("show_dapi", True))
             self.segmentation_checkbox.setChecked(
                 viewer.get("show_segmentation", True)

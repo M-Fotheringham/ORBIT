@@ -187,6 +187,7 @@ class AutomatedThresholdTests(unittest.TestCase):
             "automated_probability_slider", "automated_default_feature_selection_button", "automated_buffer_slider",
             "rephenotype_button", "automated_modelled_checkbox", "automated_edit_modelled_checkbox",
             "automated_export_button", "automated_preview_button", "automated_edit_preview_button",
+            "automated_review_checkbox", "automated_edit_review_checkbox",
         ):
             setattr(viewer, name, Mock())
         viewer.automated_nucleus_checkbox.isChecked.return_value = True
@@ -275,14 +276,14 @@ class AutomatedThresholdTests(unittest.TestCase):
         viewer.thread_pool.start.assert_not_called()
 
 
-class AutomatedPreviewTests(unittest.TestCase):
-    def test_preview_uses_identical_three_training_passes_and_scores_only_current_field(self):
-        image_states = []
+class AutomatedWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.image_states = []
         for image_index in range(2):
             intensity = np.arange(600, dtype=float).reshape(20, 30)
             masks = np.arange(1, 601).reshape(intensity.shape)
             y, x = np.indices(intensity.shape)
-            image_states.append({
+            self.image_states.append({
                 "img": _Image({"CD8": intensity}),
                 "image_path": f"image_{image_index}.tif",
                 "segmentation_masks": masks,
@@ -293,39 +294,54 @@ class AutomatedPreviewTests(unittest.TestCase):
                 "centroid_cache": {"x": x.ravel(), "y": y.ravel()},
             })
 
-        def run(preview_field):
-            fitted = []
-            scored = []
+    def _run_worker(
+        self, preview_field=None, review=None, manual_training=(), confident_calls=False
+    ):
+        fitted = []
+        scored = []
 
-            def fit(training_data, targets, feature_columns, random_seed):
-                fitted.append((training_data["feature"].tolist(), list(targets)))
-                return len(fitted), feature_columns
+        def fit(training_data, targets, feature_columns, random_seed):
+            fitted.append((training_data["feature"].tolist(), list(targets)))
+            return len(fitted), feature_columns
 
-            def score(pipeline, measurements, positive_probability_threshold):
-                scored.append((pipeline, len(measurements)))
-                feature = measurements["feature"].to_numpy()
-                probabilities = 0.49 + 0.02 * (np.rint(feature * 1200) % 2)
-                return probabilities >= positive_probability_threshold, probabilities
+        def score(pipeline, measurements, positive_probability_threshold):
+            scored.append((pipeline, len(measurements)))
+            feature = measurements["feature"].to_numpy()
+            is_positive = np.rint(feature * 1200) % 2 == 1
+            margin = 0.25 if confident_calls else 0.01
+            probabilities = np.where(is_positive, 0.5 + margin, 0.5 - margin)
+            return probabilities >= positive_probability_threshold, probabilities
 
-            worker = AutomatedPhenotypeWorker(
-                image_states, "CD8", 300, 0.15, "all", 0, ["feature"], "CD8",
-                manual_training=[], excluded_rows=[], random_seed=42,
-                preview_field=preview_field,
-            )
-            output = []
-            errors = []
-            worker.signals.finished.connect(output.append)
-            worker.signals.error.connect(errors.append)
-            with (
-                patch("orbit.gui.fov_viewer.fit_random_forest", side_effect=fit),
-                patch("orbit.gui.fov_viewer.model_calls_and_positive_probabilities", side_effect=score),
-            ):
-                worker.run()
-            self.assertFalse(errors, errors)
-            return output[0], fitted, scored
+        worker = AutomatedPhenotypeWorker(
+            self.image_states, "CD8", 300, 0.15, "all", 0, ["feature"], "CD8",
+            manual_training=manual_training, excluded_rows=[], random_seed=42,
+            preview_field=preview_field, review_training_labels=review is not None,
+        )
+        output = []
+        errors = []
+        requests = []
+        worker.signals.review_requested.connect(requests.append)
+        worker.signals.finished.connect(output.append)
+        worker.signals.error.connect(errors.append)
+        with (
+            patch("orbit.gui.fov_viewer.fit_random_forest", side_effect=fit),
+            patch("orbit.gui.fov_viewer.model_calls_and_positive_probabilities", side_effect=score),
+        ):
+            worker.run()
+            for request in requests:
+                self.assertEqual(len(fitted), request["stage"])
+                self.assertFalse(output)
+                labels = review(request)
+                if labels is None:
+                    worker.cancel_review()
+                    break
+                worker.run(labels)
+        self.assertFalse(errors, errors)
+        return output, fitted, scored, requests
 
-        full, full_training, full_scoring = run(None)
-        preview, preview_training, preview_scoring = run((1, (1, 2, 3, 4)))
+    def test_preview_uses_identical_three_training_passes_and_scores_only_current_field(self):
+        (full,), full_training, full_scoring, _ = self._run_worker()
+        (preview,), preview_training, preview_scoring, _ = self._run_worker((1, (1, 2, 3, 4)))
         self.assertEqual([len(targets) for _, targets in preview_training], [50, 60, 70])
         self.assertEqual(preview_training, full_training)
         self.assertEqual(preview_scoring, full_scoring[:-2] + [(3, 12)])
@@ -335,6 +351,61 @@ class AutomatedPreviewTests(unittest.TestCase):
         np.testing.assert_array_equal(predictions["row_indices"], rows)
         for key in ("x", "y", "positive", "positive_probability"):
             np.testing.assert_array_equal(predictions[key], full["model_predictions"][1][key][rows])
+
+
+    def test_review_edits_fit_labels_and_excludes_removed_cells_from_later_batches(self):
+        removed = []
+        corrected = []
+
+        def review(request):
+            cells = request["cells"]
+            labels = [cell["label"] for cell in cells]
+            if request["stage"] == 0:
+                self.assertEqual(cells[0]["cell_id"], "16")
+                removed.append(cells[0])
+                labels[0] = None
+                index = labels.index("positive")
+                corrected.append(cells[index])
+                labels[index] = "negative"
+            elif request["stage"] == 1:
+                removed.append(cells[0])
+                labels[0] = None
+            return labels
+
+        (result,), fitted, _, requests = self._run_worker(
+            review=review,
+            manual_training=[{"image_index": 0, "row_index": 15, "cell_id": "16", "label": "positive"}],
+        )
+        self.assertEqual([len(request["cells"]) for request in requests], [50, 10, 10])
+        self.assertEqual([len(targets) for _, targets in fitted], [49, 58, 68])
+        for candidate in removed:
+            image_index = candidate["image_index"]
+            cell_id = candidate["cell_id"]
+            row_index = candidate["row_index"]
+            self.assertEqual(result["review_removals"][image_index][cell_id], row_index)
+            feature = (row_index + image_index * 600) / 1200
+            self.assertNotIn(feature, fitted[-1][0])
+            self.assertNotIn(cell_id, result["auto_annotations"][image_index])
+        edited = corrected[0]
+        feature = (edited["row_index"] + edited["image_index"] * 600) / 1200
+        for features, targets in fitted:
+            self.assertEqual(targets[features.index(feature)], 0)
+        self.assertEqual(result["auto_annotations"][edited["image_index"]][edited["cell_id"]]["source"], "manual")
+
+    def test_review_can_finish_when_no_refinement_candidates_are_available(self):
+        (result,), fitted, _, requests = self._run_worker(
+            review=lambda request: [cell["label"] for cell in request["cells"]],
+            confident_calls=True,
+        )
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(result["model_bundle"]["training_samples"], 50)
+
+    def test_cancelling_initial_review_never_fits_or_emits_predictions(self):
+        output, fitted, scored, requests = self._run_worker(review=lambda _request: None)
+        self.assertFalse(output)
+        self.assertFalse(fitted)
+        self.assertFalse(scored)
+        self.assertEqual(len(requests), 1)
 
 
 if __name__ == "__main__":
