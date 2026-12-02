@@ -53,6 +53,7 @@ class TiledSegmentationTests(unittest.TestCase):
                 model_name="test",
                 marker_names=["Membrane"],
                 nuclear_channel_name="DAPI",
+                with_nuclei=True,
             )
 
             left_mask = np.zeros((100, 100), dtype=np.uint32)
@@ -63,9 +64,12 @@ class TiledSegmentationTests(unittest.TestCase):
                 "Centroid X px": [15.0, 95.0],
                 "Centroid Y px": [15.0, 45.0],
             })
-            self.assertEqual(
-                stitcher.add_fov(left, left_mask, left_cells, 0.5), 1
-            )
+            left_nuclei = np.zeros_like(left_mask)
+            left_nuclei[12:16, 12:16] = 1
+            left_nuclei[42:46, 92:96] = 2
+            self.assertEqual(stitcher.add_fov(
+                left, left_mask, left_cells, 0.5, nuclear_masks=left_nuclei
+            ), 1)
 
             right_mask = np.zeros((100, 100), dtype=np.uint32)
             right_mask[10:20, 10:20] = 1
@@ -75,17 +79,25 @@ class TiledSegmentationTests(unittest.TestCase):
                 "Centroid X px": [15.0, 5.0],
                 "Centroid Y px": [15.0, 45.0],
             })
-            self.assertEqual(
-                stitcher.add_fov(right, right_mask, right_cells, 0.5), 1
-            )
+            right_nuclei = np.zeros_like(right_mask)
+            right_nuclei[12:16, 12:16] = 1
+            right_nuclei[42:46, 2:6] = 2
+            self.assertEqual(stitcher.add_fov(
+                right, right_mask, right_cells, 0.5, nuclear_masks=right_nuclei
+            ), 1)
 
             cell_path, mask_path, cell_count = stitcher.finalize()
             self.assertEqual(cell_count, 2)
             cells = pd.read_csv(cell_path, sep="\t")
             self.assertEqual(cells["Cell ID"].tolist(), [1, 2])
             self.assertEqual(cells["Centroid X px"].tolist(), [15.0, 95.0])
-            mask = tifffile.memmap(mask_path)
+            mask = tifffile.imread(mask_path, series=0)
+            nuclei = tifffile.imread(mask_path, series=1)
             self.assertEqual(set(np.unique(mask)), {0, 1, 2})
+            self.assertEqual(nuclei[13, 13], 1)
+            self.assertEqual(nuclei[13, 93], 2)
+            self.assertEqual(nuclei[43, 83], 0)
+            self.assertTrue(np.all(nuclei[nuclei > 0] == mask[nuclei > 0]))
 
 
 if __name__ == "__main__":

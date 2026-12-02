@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from orbit.models import cellpose_process
 
 
@@ -73,6 +75,44 @@ class CellposeChildProcessTests(unittest.TestCase):
         self.assertEqual(connection.messages[0][0], "error")
         self.assertIn("ValueError: bad input", connection.messages[0][1])
         self.assertTrue(connection.closed)
+
+    def test_preview_child_selects_available_device_and_closes_image(self):
+        for available in (True, False):
+            with self.subTest(cuda_available=available):
+                connection = _RecordingConnection()
+                image = Mock()
+                image.path = "image.tif"
+                image.get_channel_names.return_value = ["CD8", "DAPI"]
+                image.get_region.return_value = np.arange(16).reshape(4, 4)
+                model = Mock()
+                masks = np.ones((4, 4), dtype=np.uint32)
+                nuclei = np.zeros_like(masks)
+                nuclei[1:3, 1:3] = 4
+                model.eval.side_effect = [(masks, None, None), (nuclei, None, None)]
+                with (
+                    patch("orbit.image.QPTiffImage", return_value=image),
+                    patch("orbit.models.cellpose_segmentation.cuda_compatible_gpu_available", return_value=available),
+                    patch("orbit.models.cellpose_segmentation.create_cellpose_sam_model", return_value=model) as create_model,
+                ):
+                    cellpose_process._preview_process_main(
+                        connection, "image.tif", ["CD8"], (0, 0, 4, 4),
+                        {"nuclear_channel_name": "DAPI"},
+                    )
+                kind, payload = connection.messages[0]
+                self.assertEqual(kind, "result", payload)
+                self.assertEqual(payload["compute_device"], "cuda" if available else "cpu")
+                create_model.assert_called_once_with(gpu=available)
+                cell_input, nuclear_input = [
+                    call.args[0] for call in model.eval.call_args_list
+                ]
+                self.assertTrue(np.any(cell_input[..., 0]))
+                self.assertTrue(np.any(cell_input[..., 1]))
+                self.assertFalse(np.any(cell_input[..., 2]))
+                np.testing.assert_array_equal(nuclear_input[..., 1], cell_input[..., 1])
+                self.assertFalse(np.any(nuclear_input[..., (0, 2)]))
+                self.assertEqual(np.count_nonzero(payload["nuclear_masks"]), 4)
+                image.close.assert_called_once()
+                self.assertTrue(connection.closed)
 
     def test_cuda_detection_returns_result(self):
         connection = _RecordingConnection()

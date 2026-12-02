@@ -147,7 +147,7 @@ ORBIT was designed to read [CellPose](https://github.com/mouseland/cellpose) seg
 ### 2.b Changing the displayed marker channel and colour
 
 1. Use the marker dropdown list to select a channel
-2. Use the colour dropdown list to select a pseudo colour for the marker
+2. Use the colour dropdown to select a pseudocolour. New projects use White, and new images start on the first non-DAPI channel.
 
 ### 2.c Toggling DAPI and segmentation overlays
 
@@ -159,11 +159,11 @@ Change the image displayed using the carousel arrows or by selecting an image fr
 
 ### 2.e Segmenting with CellPoseSAM
 
-1. Select Segmenting > CellPoseSAM and choose one or more membrane-guiding markers. Selected channels are normalized and merged, and DAPI is supplied as nuclear guidance when available.
-2. Click 'Preview Current FOV (CPU)' to segment only the displayed field without modifying project data. Review the overlay, then click 'Accept Preview' or 'Discard'.
+1. Select Segmenting > CellPoseSAM and choose a nuclear channel and one or more membrane markers. Cellpose-SAM uses the merged membrane markers and the nuclear channel together for whole-cell detection. A second pass uses the nuclear channel alone to delineate nuclei. Each nucleus is matched to the cell it overlaps most. Cytoplasm/membrane measurements use cell pixels outside the matched nuclei.
+2. Click 'Preview Current FOV' to segment the displayed field using a compatible CUDA GPU when available, with CPU as the fallback. Toggle the filled 'Nuclear masks' and 'Membrane outlines' independently, then click 'Accept Preview' or 'Discard'.
 3. Leave 'Only segment DAPI-positive FOVs' checked to apply the same nuclear-content rule used by random FOV generation, or clear it to cover every tile. Images without a DAPI channel use every tile.
 4. On systems with a CUDA-compatible GPU, 'Segment All Images (Tiled GPU)' divides each image into FOVs with 20% overlap, segments each FOV, and stitches a whole-image label mask using [AstroPath](https://github.com/AstroPathJHU/AstroPathPipeline)-style non-overlapping primary regions. The progress bar below the image reports FOV selection and segmentation progress.
-5. Click 'Export Segmentation' to save generated cell-data TSV and mask TIFF files. Whole-image output is streamed to disk while stitching, which avoids holding a second complete label mask in memory; the final TIFF can still be large.
+5. Click 'Export Segmentation' to save generated cell-data TSV and mask TIFF files. The TIFF stores the whole-cell labels in its first series and the matched nuclear labels in its second. Both masks are streamed to disk during whole-image stitching.
 
 ## 3. Phenotyping
 
@@ -183,15 +183,15 @@ Choose 'Select Features...' to control which shared numeric cell measurements ar
 
 ### 3.d Threshold-slider phenotyping
 
-Select Phenotyping > Threshold Slider to set a fluorescence-intensity threshold and the percentage of positive pixels required to call a cell positive. The fluorescence histogram displays `log2(1 + mean intensity)` across all cells in the current image; the second histogram displays positive-pixel percentages. Compartment checkboxes and the inward-buffer slider control which cell pixels form the denominator.
+Select Phenotyping > Threshold Slider to set a fluorescence-intensity threshold and the percentage of positive pixels required to call a cell positive. The fluorescence histogram displays `log2(1 + mean intensity)` across all cells in the current image; the second histogram displays positive-pixel percentages. Compartment checkboxes select which pixels form the denominator. The legacy inward buffer applies to cells with older masks that have no separate nuclear segmentation.
 
 ### 3.e Automated phenotyping
 
-Select Phenotyping > Automated and click 'Auto Phenotype' to reproducibly generate training labels, train a random forest, and apply it to all loaded images. Feature selection and the positive-probability threshold can be adjusted before training. Click 'Edit' to review labels and threshold settings, then 'Re-Phenotype' to apply changes.
+Select Phenotyping > Automated and click 'Auto Phenotype' to reproducibly generate training labels, train a random forest, and apply it to all loaded images. Feature selection and the positive-probability threshold can be adjusted before training. Click 'Edit' to review labels and threshold settings, then 'Re-Phenotype' to apply changes. 'Preview Phenotyping on Current FOV' uses the same training and refinement across all loaded images and displays the final predictions only for cells centered in the current field.
 
-The automated intensity slider uses one shared 1st-to-99th-percentile intensity range for the selected marker across **all loaded images**. Calibration runs in the background and is reused while the images and marker are unchanged. Changing the displayed image or FOV does not change the automated threshold. Adding or replacing an image, or selecting another marker, recalculates the range. The default slider position remains 66%, and the positive-pixel percentage and compartment settings work as before.
+Enter an intensity percentile from 0 to 100 beside either intensity slider. Threshold Slider calculates it from the current FOV. Automated Edit calculates it for the selected marker across **all loaded images**, using a background calibration that is reused when the images and marker stay the same. Automated phenotyping defaults to the 66th percentile.
 
-Small projects use every source pixel for calibration. Large projects estimate the pooled percentiles from a deterministic grid across each full-resolution image, with approximately one million pixels allocated in proportion to image area and at least one sample per image. Calibration ignores non-finite values. The separate **Threshold Slider** tool retains its FOV-based intensity range.
+Small projects use every source pixel for calibration. Large projects estimate the pooled percentiles from a deterministic grid across each full-resolution image, with approximately one million pixels allocated in proportion to image area and at least one sample per image. Calibration ignores non-finite values. The separate **Threshold Slider** tool uses all finite pixels in the displayed field.
 
 ## 4. Saving and Exporting
 

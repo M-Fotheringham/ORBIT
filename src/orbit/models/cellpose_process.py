@@ -47,6 +47,23 @@ def _segmentation_process_main(connection, request: dict) -> None:
         connection.close()
 
 
+def _preview_process_main(connection, image_path, marker_names, fov, settings):
+    try:
+        from orbit.image import QPTiffImage
+        from orbit.models.cellpose_segmentation import segment_fov_preview
+
+        image = QPTiffImage(image_path)
+        try:
+            preview = segment_fov_preview(image, marker_names, *fov, **settings)
+        finally:
+            image.close()
+        _send_message(connection, "result", preview)
+    except BaseException:
+        _send_message(connection, "error", traceback.format_exc())
+    finally:
+        connection.close()
+
+
 def _cuda_detection_process_main(connection) -> None:
     """Detect CUDA in a child so the GUI never initializes the CUDA runtime."""
     try:
@@ -118,6 +135,16 @@ def cuda_compatibility_details_isolated() -> dict:
     return dict(_run_process(_cuda_detection_process_main))
 
 
+def segment_fov_preview_isolated(
+    image_path, marker_names, y0, x0, height, width, **settings
+) -> dict:
+    """Keep Cellpose preview inference isolated from Qt and OpenGL."""
+    return _run_process(
+        _preview_process_main,
+        (str(image_path), list(marker_names), (y0, x0, height, width), settings),
+    )
+
+
 def segment_project_image_paths_isolated(
     image_paths: Iterable[str | Path],
     selected_marker_names: Iterable[str],
@@ -155,5 +182,6 @@ def segment_project_image_paths_isolated(
 __all__ = [
     "CellposeProcessError",
     "cuda_compatibility_details_isolated",
+    "segment_fov_preview_isolated",
     "segment_project_image_paths_isolated",
 ]

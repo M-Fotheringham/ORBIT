@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -19,11 +19,12 @@ from orbit.models.tiled_segmentation import (
     AstroPathMaskStitcher,
     DEFAULT_SEGMENTATION_FOV_OVERLAP,
     DEFAULT_SEGMENTATION_FOV_SIZE,
+    NUCLEAR_MASK_METADATA,
     SegmentationFOV,
     select_dapi_positive_fovs,
     tiled_segmentation_fovs,
 )
-from orbit.threshold import compartment_mask_for_rows
+from orbit.threshold import LEGACY_NUCLEUS_LABEL, compartment_mask_for_rows
 
 CELLPOSE_SAM_MODEL = "cpsam_v2"
 CELLPOSE_SAM_MODEL_SIZE_BYTES = 1_233_586_851
@@ -347,7 +348,7 @@ def build_cellpose_input(
 
 
 def create_cellpose_sam_model(gpu: bool = True):
-    """Load Cellpose-SAM for CUDA batch work or CPU FOV previews."""
+    """Load Cellpose-SAM on CUDA or CPU."""
     if gpu and not cuda_compatible_gpu_available():
         raise RuntimeError(
             "Cellpose-SAM segmentation requires a CUDA-compatible GPU, but "
@@ -534,14 +535,12 @@ def measure_segmented_cells(
     image,
     pixel_size_um: float = DEFAULT_PIXEL_SIZE_UM,
     membrane_width_um: float = DEFAULT_MEMBRANE_COMPARTMENT_WIDTH_UM,
+    *,
+    nuclear_masks: np.ndarray | None = None,
 ) -> pd.DataFrame:
-    """Create morphology and compartment fluorescence data for every cell.
-
-    Cellpose-SAM returns one whole-cell label mask. ORBIT therefore defines the
-    membrane compartment as the outer ``membrane_width_um`` of each cell and
-    the nucleus compartment as the remaining eroded interior. Together these
-    two disjoint compartments cover the complete Cellpose cell mask.
-    """
+    """Measure each cell and its nuclear and non-nuclear compartments."""
+    if not np.isfinite(pixel_size_um) or pixel_size_um <= 0:
+        raise ValueError("The pixel size must be a finite positive number.")
     masks = np.asarray(masks)
     if masks.ndim != 2:
         raise ValueError(f"Cellpose returned a non-2D mask: {masks.shape}.")
@@ -606,11 +605,15 @@ def measure_segmented_cells(
 
     cell_ids = cells["Cell ID"].to_numpy(dtype=np.int64)
     maximum_label = int(masks.max())
-    nucleus_pixels, membrane_pixels = _segmentation_compartment_masks(
-        masks,
-        pixel_size_um=pixel_size_um,
-        membrane_width_um=membrane_width_um,
-    )
+    if nuclear_masks is None:
+        nucleus_pixels, membrane_pixels = _segmentation_compartment_masks(
+            masks, pixel_size_um=pixel_size_um, membrane_width_um=membrane_width_um
+        )
+    else:
+        if nuclear_masks.shape != masks.shape:
+            raise ValueError("The nuclear mask must match the cell mask.")
+        nucleus_pixels = (nuclear_masks > 0) & (nuclear_masks == masks)
+        membrane_pixels = (masks > 0) & ~nucleus_pixels
     nucleus_counts = _compartment_pixel_counts(
         masks,
         nucleus_pixels,
@@ -674,6 +677,49 @@ def _offset_fov_measurements(
     return cells
 
 
+def assign_nuclei_to_cells(cells: np.ndarray, nuclei: np.ndarray) -> np.ndarray:
+    """Assign each nucleus to its largest-overlap cell and clip to that cell."""
+    if nuclei.shape != cells.shape:
+        raise ValueError("Nuclear and cell masks must have the same dimensions.")
+    shared = (cells > 0) & (nuclei > 0)
+    result = np.zeros_like(cells)
+    if np.any(shared):
+        pairs, counts = np.unique(
+            np.column_stack((nuclei[shared], cells[shared])),
+            return_counts=True,
+            axis=0,
+        )
+        order = np.lexsort((pairs[:, 1], -counts, pairs[:, 0]))
+        ranked = pairs[order]
+        _, first = np.unique(ranked[:, 0], return_index=True)
+        winners = np.zeros(int(nuclei.max()) + 1, dtype=cells.dtype)
+        winners[ranked[first, 0]] = ranked[first, 1]
+        belongs_to_cell = shared & (winners[nuclei] == cells)
+        result[belongs_to_cell] = cells[belongs_to_cell]
+    return result
+
+
+def _segment_compartments(image, markers, nuclear_channel_name, model):
+    cell_input, nuclear_name = build_cellpose_input(
+        image, markers, nuclear_channel_name=nuclear_channel_name
+    )
+
+    def labels(model_input):
+        masks, _flows, _styles = model.eval(
+            model_input, channel_axis=-1, normalize=True, diameter=None,
+            batch_size=8, tile_overlap=0.1,
+        )
+        return np.asarray(masks, dtype=np.uint32)
+
+    cells = labels(cell_input)
+    if nuclear_name is None:
+        return cells, np.zeros_like(cells)
+
+    nuclear_input = np.zeros_like(cell_input)
+    nuclear_input[..., 1] = cell_input[..., 1]
+    return cells, assign_nuclei_to_cells(cells, labels(nuclear_input))
+
+
 def segment_fov_preview(
     image,
     selected_marker_names: Iterable[str],
@@ -687,30 +733,22 @@ def segment_fov_preview(
     nuclear_channel_name: str | None = None,
     membrane_width_um: float = DEFAULT_MEMBRANE_COMPARTMENT_WIDTH_UM,
 ) -> dict:
-    """Segment only the displayed FOV on CPU without changing project data."""
+    """Segment a displayed FOV using CUDA when supported."""
     selected = list(dict.fromkeys(str(name) for name in selected_marker_names))
     region_image = _RegionImage(image, int(y0), int(x0), int(height), int(width))
-    model_input, nuclear_name = build_cellpose_input(
-        region_image,
-        selected,
-        nuclear_channel_name=nuclear_channel_name,
+    nuclear_name = resolve_nuclear_channel_name(
+        region_image.get_channel_names(), nuclear_channel_name
     )
     if model is None:
-        model = create_cellpose_sam_model(gpu=False)
-    masks, _flows, _styles = model.eval(
-        model_input,
-        channel_axis=-1,
-        normalize=True,
-        diameter=None,
-        batch_size=8,
-        tile_overlap=0.1,
+        use_cuda = cuda_compatible_gpu_available()
+        model = create_cellpose_sam_model(gpu=use_cuda)
+    else:
+        use_cuda = getattr(getattr(model, "device", None), "type", None) == "cuda"
+    masks, nuclear_masks = _segment_compartments(
+        region_image, selected, nuclear_name, model
     )
-    masks = np.asarray(masks, dtype=np.uint32)
     cell_data = measure_segmented_cells(
-        masks,
-        region_image,
-        pixel_size_um=pixel_size_um,
-        membrane_width_um=membrane_width_um,
+        masks, region_image, pixel_size_um=pixel_size_um, nuclear_masks=nuclear_masks
     )
     cell_data = _offset_fov_measurements(
         cell_data, y0=int(y0), x0=int(x0), pixel_size_um=pixel_size_um
@@ -722,16 +760,29 @@ def segment_fov_preview(
         "width": int(width),
         "height": int(height),
         "masks": masks,
+        "nuclear_masks": nuclear_masks,
         "cell_data": cell_data,
         "cell_count": len(cell_data),
         "marker_names": selected,
         "nuclear_channel_name": nuclear_name,
         "model_name": CELLPOSE_SAM_MODEL,
-        "compute_device": "cpu",
+        "compute_device": "cuda" if use_cuda else "cpu",
         "scope": "current_fov",
         "pixel_size_um": float(pixel_size_um),
-        "membrane_width_um": float(membrane_width_um),
     }
+
+
+@contextmanager
+def segmentation_merge_buffers(image_shape: tuple[int, int], directory: Path):
+    """Stage an accepted preview on disk even when the source is a whole slide."""
+    with ExitStack() as resources:
+        buffers = []
+        for _ in range(2):
+            file = resources.enter_context(tempfile.TemporaryFile(dir=directory))
+            buffer = np.memmap(file, dtype=np.uint32, mode="w+", shape=image_shape)
+            resources.callback(buffer._mmap.close)
+            buffers.append(buffer)
+        yield tuple(buffers)
 
 
 def merge_fov_segmentation(
@@ -740,7 +791,9 @@ def merge_fov_segmentation(
     image_shape: tuple[int, int],
     existing_masks: np.ndarray | None,
     existing_cell_data: pd.DataFrame | None,
-) -> tuple[np.ndarray, pd.DataFrame]:
+    existing_nuclear_masks: np.ndarray | None = None,
+    output_masks: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, pd.DataFrame, np.ndarray]:
     """Accept a preview by replacing cells intersecting its rectangular FOV."""
     height, width = map(int, image_shape)
     y0, x0 = int(preview["y0"]), int(preview["x0"])
@@ -748,17 +801,32 @@ def merge_fov_segmentation(
     y1, x1 = y0 + local_masks.shape[0], x0 + local_masks.shape[1]
     if y0 < 0 or x0 < 0 or y1 > height or x1 > width:
         raise ValueError("The segmentation preview lies outside the source image.")
-    if existing_masks is None:
-        merged_masks = np.zeros((height, width), dtype=np.uint32)
-    else:
-        if tuple(existing_masks.shape) != (height, width):
+    for mask in (existing_masks, existing_nuclear_masks):
+        if mask is not None and mask.shape != (height, width):
             raise ValueError("The existing segmentation dimensions do not match the image.")
-        merged_masks = np.array(existing_masks, dtype=np.uint32, copy=True)
+    if output_masks is None:
+        merged_masks = np.empty((height, width), dtype=np.uint32)
+        merged_nuclei = np.empty_like(merged_masks)
+    else:
+        merged_masks, merged_nuclei = output_masks
+    for start in range(0, height, 256):
+        rows = slice(start, start + 256)
+        merged_masks[rows] = 0 if existing_masks is None else existing_masks[rows]
+        if existing_nuclear_masks is None:
+            merged_nuclei[rows] = np.where(
+                merged_masks[rows] > 0, LEGACY_NUCLEUS_LABEL, 0
+            )
+        else:
+            merged_nuclei[rows] = existing_nuclear_masks[rows]
 
     replaced_labels = np.unique(merged_masks[y0:y1, x0:x1])
     replaced_labels = replaced_labels[replaced_labels > 0]
-    for label in replaced_labels:
-        merged_masks[merged_masks == label] = 0
+    if replaced_labels.size:
+        for start in range(0, height, 256):
+            cells = merged_masks[start:start + 256]
+            removed = np.isin(cells, replaced_labels)
+            cells[removed] = 0
+            merged_nuclei[start:start + 256][removed] = 0
 
     maximum_label = int(merged_masks.max(initial=0))
     relabelled = np.zeros_like(local_masks, dtype=np.uint32)
@@ -771,6 +839,12 @@ def merge_fov_segmentation(
     for old_label, new_label in label_mapping.items():
         relabelled[local_masks == old_label] = new_label
     merged_masks[y0:y1, x0:x1] = relabelled
+    local_nuclei = preview["nuclear_masks"]
+    if local_nuclei.shape != local_masks.shape:
+        raise ValueError("The preview nuclear mask must match the cell mask.")
+    merged_nuclei[y0:y1, x0:x1] = np.where(
+        local_nuclei > 0, relabelled, 0
+    )
 
     new_cells = preview["cell_data"].copy()
     if "Cell ID" in new_cells:
@@ -811,7 +885,7 @@ def merge_fov_segmentation(
         merged_cells = pd.concat([retained, new_cells], ignore_index=True, sort=False)
     if "Cell ID" in merged_cells:
         merged_cells = merged_cells.sort_values("Cell ID").reset_index(drop=True)
-    return merged_masks, merged_cells
+    return merged_masks, merged_cells, merged_nuclei
 
 
 def _temporary_path(target: Path) -> Path:
@@ -831,6 +905,7 @@ def _write_segmentation_outputs(
     cell_data: pd.DataFrame,
     marker_names: Iterable[str],
     nuclear_channel_name: str | None,
+    nuclear_masks: np.ndarray | None = None,
 ) -> tuple[Path, Path]:
     """Atomically write one cell-data/mask output pair."""
     cell_path.parent.mkdir(parents=True, exist_ok=True)
@@ -850,6 +925,15 @@ def _write_segmentation_outputs(
                 "ORBIT nuclear marker": nuclear_channel_name or "",
             },
         )
+        if nuclear_masks is not None:
+            if nuclear_masks.shape != masks.shape:
+                raise ValueError("The nuclear mask must match the cell mask.")
+            tifffile.imwrite(
+                temporary_mask_path,
+                np.asarray(nuclear_masks, dtype=np.uint32),
+                append=True,
+                metadata=NUCLEAR_MASK_METADATA,
+            )
         os.replace(temporary_cell_path, cell_path)
         os.replace(temporary_mask_path, mask_path)
     finally:
@@ -858,12 +942,28 @@ def _write_segmentation_outputs(
     return cell_path, mask_path
 
 
+def read_nuclear_mask(mask_path: str | Path, shape: tuple[int, int]) -> np.ndarray | None:
+    """Read the optional nuclear series alongside the legacy-compatible cell mask."""
+    with tifffile.TiffFile(mask_path) as tiff:
+        metadata = tiff.shaped_metadata or ()
+        if len(metadata) < 2 or not (metadata[1] or {}).get("ORBIT nuclear mask"):
+            return None
+        if tiff.series[1].shape != shape:
+            raise ValueError("The nuclear mask dimensions do not match the cell mask.")
+    try:
+        return tifffile.memmap(mask_path, series=1, mode="r")
+    except ValueError:
+        return tifffile.imread(mask_path, series=1)
+
+
 def save_segmentation_outputs(
     image_path: str | Path,
     masks: np.ndarray,
     cell_data: pd.DataFrame,
     marker_names: Iterable[str],
     nuclear_channel_name: str | None,
+    *,
+    nuclear_masks: np.ndarray | None = None,
 ) -> tuple[Path, Path]:
     """Atomically replace ORBIT's generated mask and cell-data outputs."""
     cell_path, mask_path = output_paths_for_image(image_path)
@@ -874,6 +974,7 @@ def save_segmentation_outputs(
         cell_data,
         marker_names,
         nuclear_channel_name,
+        nuclear_masks,
     )
 
 
@@ -885,6 +986,8 @@ def export_segmentation_outputs(
     marker_names: Iterable[str] = (),
     nuclear_channel_name: str | None = None,
     filename_stem: str | None = None,
+    *,
+    nuclear_masks: np.ndarray | None = None,
 ) -> tuple[Path, Path]:
     """Export a Cellpose data table and label mask to a chosen directory."""
     destination = Path(destination_directory).expanduser().resolve()
@@ -904,6 +1007,7 @@ def export_segmentation_outputs(
         cell_data,
         marker_names,
         nuclear_channel_name,
+        nuclear_masks,
     )
 
 
@@ -971,6 +1075,7 @@ def segment_image(
         model_name=CELLPOSE_SAM_MODEL,
         marker_names=selected,
         nuclear_channel_name=nuclear_name,
+        with_nuclei=True,
     )
     finalized = False
     try:
@@ -982,32 +1087,22 @@ def segment_image(
                 fov.height,
                 fov.width,
             )
-            model_input, _nuclear_name = build_cellpose_input(
-                region_image,
-                selected,
-                nuclear_channel_name=nuclear_name,
+            masks, nuclear_masks = _segment_compartments(
+                region_image, selected, nuclear_name, model
             )
-            masks, _flows, _styles = model.eval(
-                model_input,
-                channel_axis=-1,
-                normalize=True,
-                diameter=None,
-                batch_size=8,
-                tile_overlap=0.1,
-            )
-            masks = np.asarray(masks, dtype=np.uint32)
             if np.any(masks > 0):
                 cells = measure_segmented_cells(
                     masks,
                     region_image,
                     pixel_size_um=pixel_size_um,
-                    membrane_width_um=membrane_width_um,
+                    nuclear_masks=nuclear_masks,
                 )
                 stitcher.add_fov(
                     fov,
                     masks,
                     cells,
                     pixel_size_um=pixel_size_um,
+                    nuclear_masks=nuclear_masks,
                 )
             if progress_callback is not None:
                 global_current = int(progress_offset) + current
@@ -1038,7 +1133,7 @@ def segment_image(
         "cell_count": int(cell_count),
         "marker_names": selected,
         "nuclear_channel_name": nuclear_name,
-        "membrane_width_um": float(membrane_width_um),
+        "compartments": "separate_cellpose_masks",
         "model_name": CELLPOSE_SAM_MODEL,
         "compute_device": "cuda",
         "scope": "tiled_whole_image",
