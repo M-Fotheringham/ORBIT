@@ -1,5 +1,6 @@
 import json
 import traceback
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,7 @@ from PySide6.QtWidgets import (
     QWidget, QPushButton, QLabel, QFileDialog, QVBoxLayout, QHBoxLayout,
     QComboBox, QCheckBox, QProgressBar, QSizePolicy, QLineEdit, QGroupBox,
     QFormLayout, QMessageBox, QMenuBar, QSlider, QStackedWidget, QScrollArea,
-    QToolTip, QDialog, QDialogButtonBox, QListWidget, QListWidgetItem,
+    QToolTip, QDialog, QDialogButtonBox, QListWidget, QListWidgetItem, QStyle,
 )
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QAction, QActionGroup,
@@ -29,7 +30,10 @@ from orbit.coordinates import (
     coordinates_are_microns,
 )
 from orbit.gui.alien_assistant import AlienAssistantWidget
-from orbit.gui.napari_canvas import NapariImageCanvas
+from orbit.gui.napari_canvas import (
+    DEFAULT_DISPLAY_COLOR, NAPARI_COLORMAPS, NapariImageCanvas,
+)
+from orbit.gui.training_label_review import TrainingLabelReviewDialog
 from orbit.models.random_forest import (
     DEFAULT_POSITIVE_PROBABILITY_THRESHOLD,
     MODEL_FORMAT,
@@ -62,15 +66,18 @@ from orbit.models.cellpose_segmentation import (
     DEFAULT_SEGMENTATION_FOV_OVERLAP,
     DEFAULT_SEGMENTATION_FOV_SIZE,
     export_segmentation_outputs,
+    is_dapi_channel,
     merge_fov_segmentation,
     membrane_marker_names,
     output_paths_for_image,
+    read_nuclear_mask,
     segmentation_export_paths,
+    segmentation_merge_buffers,
     save_segmentation_outputs,
-    segment_fov_preview,
 )
 from orbit.models.cellpose_process import (
     cuda_compatibility_details_isolated,
+    segment_fov_preview_isolated,
     segment_project_image_paths_isolated,
 )
 from orbit.project import (
@@ -83,19 +90,14 @@ from orbit.project import (
     write_provenance,
 )
 from orbit.threshold import (
+    LEGACY_NUCLEUS_LABEL,
     cell_statistics_by_threshold,
-    intensity_threshold_from_slider,
-    intensity_threshold_from_range,
-    pooled_image_intensity_range,
+    display_intensity_samples,
+    intensity_at_percentile,
+    pooled_image_intensity_samples,
     phenotype_cells_by_threshold,
 )
 
-
-COLOR_MAPS = {
-    "Gray": (1, 1, 1), "Red": (1, 0, 0), "Green": (0, 1, 0),
-    "Blue": (0, 0, 1), "Cyan": (0, 1, 1),
-    "Magenta": (1, 0, 1), "Yellow": (1, 1, 0),
-}
 
 DEFAULT_PIXEL_SIZE_UM = 0.5064
 THRESHOLD_HISTOGRAM_BINS = 30
@@ -104,10 +106,6 @@ DEFAULT_INWARD_BUFFER_UM = 1.0
 MAXIMUM_INWARD_BUFFER_UM = 5.0
 DEFAULT_INWARD_BUFFER_SLIDER_VALUE = int(
     DEFAULT_INWARD_BUFFER_UM * THRESHOLD_BUFFER_SLIDER_STEPS_PER_UM
-)
-DEFAULT_CELLPOSE_MEMBRANE_WIDTH_SLIDER_VALUE = int(
-    DEFAULT_MEMBRANE_COMPARTMENT_WIDTH_UM
-    * THRESHOLD_BUFFER_SLIDER_STEPS_PER_UM
 )
 MAXIMUM_INWARD_BUFFER_SLIDER_VALUE = int(
     MAXIMUM_INWARD_BUFFER_UM * THRESHOLD_BUFFER_SLIDER_STEPS_PER_UM
@@ -123,9 +121,8 @@ DEFAULT_FEATURE_SELECTION_TEXT = (
 
 TOOL_GUIDANCE = {
     "cellpose_sam": (
-        "Select shared membrane markers, set the membrane measurement width, "
-        "and click Segment. ORBIT merges the selected channels, with DAPI "
-        "supplied for nuclei when available."
+        "Choose a nuclear channel and membrane markers. ORBIT segments nuclei "
+        "and cell boundaries separately."
     ),
     "random_forest": (
         "Click segmented cells to label positive and negative examples. "
@@ -170,12 +167,7 @@ def buffer_slider_from_pixels(pixels):
 def buffer_distance_label(slider_value):
     microns = buffer_microns_from_slider(slider_value)
     pixels = buffer_pixels_from_slider(slider_value)
-    return f"Inward boundary distance: {microns:.1f} µm ({pixels} px)"
-
-
-def cellpose_membrane_width_label(slider_value):
-    microns = buffer_microns_from_slider(slider_value)
-    return f"Membrane measurement width: {microns:.1f} µm"
+    return f"Legacy inward boundary distance: {microns:.1f} µm ({pixels} px)"
 
 
 class CellHistogramWidget(QWidget):
@@ -457,7 +449,7 @@ class CellposeSegmentationWorker(QRunnable):
 
 
 class CellposeFOVPreviewWorker(QRunnable):
-    """Segment only the displayed field on CPU for review before acceptance."""
+    """Segment the displayed field for review before acceptance."""
 
     def __init__(
         self,
@@ -487,8 +479,8 @@ class CellposeFOVPreviewWorker(QRunnable):
 
     def run(self):
         try:
-            result = segment_fov_preview(
-                self.image,
+            result = segment_fov_preview_isolated(
+                self.image.path,
                 self.marker_names,
                 self.y0,
                 self.x0,
@@ -530,7 +522,7 @@ class ThresholdHistogramSignals(QObject):
     error = Signal(object)
 
 
-class AutomatedThresholdRangeWorker(QRunnable):
+class AutomatedThresholdCalibrationWorker(QRunnable):
     """Calibrate the selected marker across every loaded image off the GUI thread."""
 
     def __init__(self, key, images, channel_name):
@@ -542,10 +534,8 @@ class AutomatedThresholdRangeWorker(QRunnable):
 
     def run(self):
         try:
-            intensity_range = pooled_image_intensity_range(
-                self.images, self.channel_name
-            )
-            self.signals.finished.emit({"key": self.key, "range": intensity_range})
+            samples = pooled_image_intensity_samples(self.images, self.channel_name)
+            self.signals.finished.emit({"key": self.key, "samples": samples})
         except Exception:
             self.signals.error.emit({"key": self.key, "error": traceback.format_exc()})
 
@@ -585,6 +575,7 @@ class ThresholdHistogramWorker(QRunnable):
             result = cell_statistics_by_threshold(
                 channel=channel,
                 masks=self.image_state["segmentation_masks"],
+                nuclear_masks=self.image_state.get("nuclear_masks"),
                 cell_data=self.image_state["cell_data"],
                 centroid_x=centroid_cache["x"],
                 centroid_y=centroid_cache["y"],
@@ -644,6 +635,7 @@ class ThresholdApplyWorker(QRunnable):
                 result = phenotype_cells_by_threshold(
                     channel=channel,
                     masks=state["segmentation_masks"],
+                    nuclear_masks=state.get("nuclear_masks"),
                     cell_data=state["cell_data"],
                     centroid_x=centroid_cache["x"],
                     centroid_y=centroid_cache["y"],
@@ -667,7 +659,20 @@ class ThresholdApplyWorker(QRunnable):
             self.signals.error.emit(traceback.format_exc())
 
 
-class AutomatedPhenotypeWorker(QRunnable):
+def fov_cell_rows(centroids, rect):
+    """Select cell rows whose centroids fall inside the displayed rectangle."""
+    x0, y0, width, height = rect
+    x, y = centroids["x"], centroids["y"]
+    return np.flatnonzero(
+        (x >= x0) & (x < x0 + width) & (y >= y0) & (y < y0 + height)
+    )
+
+
+class AutomatedPhenotypeSignals(ThresholdWorkerSignals):
+    review_requested = Signal(object)
+
+
+class AutomatedPhenotypeWorker:
     """Threshold, select training cells, fit, and apply a random forest."""
 
     def __init__(
@@ -684,8 +689,9 @@ class AutomatedPhenotypeWorker(QRunnable):
         excluded_rows,
         random_seed,
         decision_threshold=DEFAULT_POSITIVE_PROBABILITY_THRESHOLD,
+        preview_field=None,
+        review_training_labels=False,
     ):
-        super().__init__()
         self.image_states = image_states
         self.channel_name = channel_name
         self.intensity_threshold = intensity_threshold
@@ -698,350 +704,408 @@ class AutomatedPhenotypeWorker(QRunnable):
         self.excluded_rows = excluded_rows
         self.random_seed = random_seed
         self.decision_threshold = float(decision_threshold)
-        self.signals = ThresholdWorkerSignals()
+        self.preview_field = preview_field
+        self.review_training_labels = review_training_labels
+        self.signals = AutomatedPhenotypeSignals()
+        self._workflow = self._phenotype()
 
-    def run(self):
+    def run(self, reviewed_labels=None):
         try:
-            threshold_results = []
-            offsets = [0]
-            for state in self.image_states:
-                channel_names = list(state["img"].get_channel_names())
-                if self.channel_name not in channel_names:
-                    raise ValueError(
-                        f"{Path(state['image_path']).name} does not contain the "
-                        f"channel '{self.channel_name}'."
-                    )
-                channel = state["img"].get_channel(
-                    channel_names.index(self.channel_name)
-                )
-                centroids = state["centroid_cache"]
-                result = phenotype_cells_by_threshold(
-                    channel=channel,
-                    masks=state["segmentation_masks"],
-                    cell_data=state["cell_data"],
-                    centroid_x=centroids["x"],
-                    centroid_y=centroids["y"],
-                    intensity_threshold=self.intensity_threshold,
-                    positive_pixel_fraction=self.positive_pixel_fraction,
-                    compartment=self.compartment,
-                    inward_buffer_pixels=self.inward_buffer_pixels,
-                )
-                result.update({
-                    "x": centroids["x"],
-                    "y": centroids["y"],
-                    "channel_name": self.channel_name,
-                    "intensity_threshold": self.intensity_threshold,
-                    "positive_pixel_fraction": self.positive_pixel_fraction,
-                    "compartment": self.compartment,
-                    "inward_buffer_pixels": self.inward_buffer_pixels,
-                })
-                threshold_results.append(result)
-                offsets.append(offsets[-1] + len(state["cell_data"]))
-
-            all_fractions = np.concatenate([
-                result["positive_fraction"] for result in threshold_results
-            ])
-            all_fluorescence = np.concatenate([
-                result["mean_intensity"] for result in threshold_results
-            ])
-            excluded_global = {
-                offsets[image_index] + int(row_index)
-                for image_index, row_index in self.excluded_rows
-            }
-            manual_global = []
-            for item in self.manual_training:
-                global_index = offsets[item["image_index"]] + item["row_index"]
-                manual_global.append((global_index, item["label"]))
-                excluded_global.add(global_index)
-
-            manual_positive = sum(
-                label == "positive" for _, label in manual_global
-            )
-            manual_negative = sum(
-                label == "negative" for _, label in manual_global
-            )
-            requested_positive = max(
-                AUTOMATED_POSITIVE_TRAINING_COUNT - manual_positive, 0
-            )
-            requested_negative = max(
-                AUTOMATED_NEGATIVE_TRAINING_COUNT - manual_negative, 0
-            )
-            requested_low_negative = int(round(
-                requested_negative
-                * AUTOMATED_LOW_NEGATIVE_TRAINING_COUNT
-                / AUTOMATED_NEGATIVE_TRAINING_COUNT
-            ))
-            requested_low_negative = min(
-                requested_low_negative,
-                AUTOMATED_LOW_NEGATIVE_TRAINING_COUNT,
-            )
-            requested_mid_negative = (
-                requested_negative - requested_low_negative
-            )
-            selected = select_automated_training_indices(
-                all_fractions,
-                positive_pixel_fraction=self.positive_pixel_fraction,
-                low_negative_count=requested_low_negative,
-                mid_negative_count=requested_mid_negative,
-                positive_count=requested_positive,
-                top_positive_fraction=AUTOMATED_TOP_POSITIVE_FRACTION,
-                fluorescence_values=all_fluorescence,
-                excluded_indices=np.asarray(sorted(excluded_global), dtype=np.int64),
-                random_seed=self.random_seed,
-            )
-
-            image_for_global = np.concatenate([
-                np.full(len(state["cell_data"]), image_index, dtype=np.int64)
-                for image_index, state in enumerate(self.image_states)
-            ])
-            row_for_global = np.concatenate([
-                np.arange(len(state["cell_data"]), dtype=np.int64)
-                for state in self.image_states
-            ])
-            auto_annotations = [dict() for _ in self.image_states]
-            training_references = list(manual_global)
-
-            def add_automated_annotations(label, global_indices):
-                for global_index in global_indices:
-                    global_index = int(global_index)
-                    image_index = int(image_for_global[global_index])
-                    row_index = int(row_for_global[global_index])
-                    threshold_result = threshold_results[image_index]
-                    cell_id = str(int(threshold_result["mask_label"][row_index]))
-                    auto_annotations[image_index][cell_id] = {
-                        "cell_id": cell_id,
-                        "label": label,
-                        "centroid_x": float(threshold_result["x"][row_index]),
-                        "centroid_y": float(threshold_result["y"][row_index]),
-                        "row_index": row_index,
-                        "source": "automated",
-                    }
-                    training_references.append((global_index, label))
-
-            for label, global_indices in (
-                ("negative", selected["negative"]),
-                ("positive", selected["positive"]),
-            ):
-                add_automated_annotations(label, global_indices)
-
-            def fit_automated_model(references):
-                rows = []
-                targets = []
-                for global_index, label in references:
-                    image_index = int(image_for_global[global_index])
-                    row_index = int(row_for_global[global_index])
-                    rows.append(
-                        self.image_states[image_index]["cell_data"].iloc[
-                            row_index
-                        ][self.feature_columns]
-                    )
-                    targets.append(1 if label == "positive" else 0)
-                if set(targets) != {0, 1}:
-                    raise ValueError(
-                        "Automated phenotyping requires both positive and "
-                        "negative training cells."
-                    )
-
-                training_data = pd.DataFrame(
-                    rows, columns=self.feature_columns
-                )
-                pipeline, usable_features = fit_random_forest(
-                    training_data=training_data,
-                    targets=targets,
-                    feature_columns=self.feature_columns,
-                    random_seed=self.random_seed,
-                )
-                return pipeline, usable_features, targets
-
-            # First fit: the original balanced 25-positive/25-negative set.
-            initial_pipeline, initial_features, _ = fit_automated_model(
-                training_references
-            )
-            initial_calls = []
-            initial_positive_probabilities = []
-            for state in self.image_states:
-                measurements = state["cell_data"][initial_features].apply(
-                    pd.to_numeric, errors="coerce"
-                )
-                calls, probabilities = model_calls_and_positive_probabilities(
-                    initial_pipeline, measurements,
-                    positive_probability_threshold=self.decision_threshold,
-                )
-                initial_calls.append(calls)
-                initial_positive_probabilities.append(probabilities)
-
-            first_refinement_excluded = excluded_global | {
-                int(global_index) for global_index, _ in training_references
-            }
-            first_refinement_seed = random_seed_for_stage(
-                1, self.random_seed
-            )
-            first_refinement = select_automated_refinement_indices(
-                predicted_positive=np.concatenate(initial_calls),
-                positive_probabilities=np.concatenate(
-                    initial_positive_probabilities
-                ),
-                fluorescence_values=all_fluorescence,
-                positive_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
-                negative_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
-                maximum_call_probability=(
-                    AUTOMATED_REFINEMENT_MAX_CALL_PROBABILITY
-                ),
-                fluorescence_tail_fraction=(
-                    AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
-                ),
-                excluded_indices=np.asarray(
-                    sorted(first_refinement_excluded), dtype=np.int64
-                ),
-                random_seed=first_refinement_seed,
-            )
-            # High-fluorescence uncertain negatives teach the positive class;
-            # low-fluorescence uncertain positives teach the negative class.
-            add_automated_annotations(
-                "positive", first_refinement["positive"]
-            )
-            add_automated_annotations(
-                "negative", first_refinement["negative"]
-            )
-
-            # Second fit: retrain with 30 examples per class, then identify a
-            # second set of harder examples using a stricter 55% confidence.
-            second_pipeline, second_features, _ = fit_automated_model(
-                training_references
-            )
-            second_calls = []
-            second_positive_probabilities = []
-            for state in self.image_states:
-                measurements = state["cell_data"][second_features].apply(
-                    pd.to_numeric, errors="coerce"
-                )
-                calls, probabilities = model_calls_and_positive_probabilities(
-                    second_pipeline, measurements,
-                    positive_probability_threshold=self.decision_threshold,
-                )
-                second_calls.append(calls)
-                second_positive_probabilities.append(probabilities)
-
-            second_refinement_excluded = excluded_global | {
-                int(global_index) for global_index, _ in training_references
-            }
-            second_refinement_seed = random_seed_for_stage(
-                2, self.random_seed
-            )
-            second_refinement = select_automated_refinement_indices(
-                predicted_positive=np.concatenate(second_calls),
-                positive_probabilities=np.concatenate(
-                    second_positive_probabilities
-                ),
-                fluorescence_values=all_fluorescence,
-                positive_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
-                negative_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
-                maximum_call_probability=(
-                    AUTOMATED_SECOND_REFINEMENT_MAX_CALL_PROBABILITY
-                ),
-                fluorescence_tail_fraction=(
-                    AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
-                ),
-                excluded_indices=np.asarray(
-                    sorted(second_refinement_excluded), dtype=np.int64
-                ),
-                random_seed=second_refinement_seed,
-            )
-            add_automated_annotations(
-                "positive", second_refinement["positive"]
-            )
-            add_automated_annotations(
-                "negative", second_refinement["negative"]
-            )
-
-            # Third and final fit: train from scratch on 35 examples per class.
-            pipeline, usable_features, targets = fit_automated_model(
-                training_references
-            )
-            model_bundle = {
-                "format": MODEL_FORMAT,
-                "version": MODEL_VERSION,
-                "phenotype_name": self.phenotype_name,
-                "feature_columns": usable_features,
-                "algorithm": RANDOM_FOREST_ALGORITHM,
-                "training_samples": len(targets),
-                "decision_threshold": self.decision_threshold,
-                "feature_selection": "user",
-                "pipeline": pipeline,
-                "automated": {
-                    "channel_name": self.channel_name,
-                    "intensity_threshold": self.intensity_threshold,
-                    "intensity_threshold_scope": "all_loaded_images",
-                    "positive_pixel_fraction": self.positive_pixel_fraction,
-                    "compartment": self.compartment,
-                    "inward_buffer_pixels": self.inward_buffer_pixels,
-                    "negative_low_fluorescence_fraction": 0.50,
-                    "negative_mid_fluorescence_range": [0.51, 0.80],
-                    "top_positive_fraction": AUTOMATED_TOP_POSITIVE_FRACTION,
-                    "refinement_max_call_probability": (
-                        AUTOMATED_REFINEMENT_MAX_CALL_PROBABILITY
-                    ),
-                    "refinement_fluorescence_tail_fraction": (
-                        AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
-                    ),
-                    "refinement_positive_count": len(
-                        first_refinement["positive"]
-                    ),
-                    "refinement_negative_count": len(
-                        first_refinement["negative"]
-                    ),
-                    "second_refinement_max_call_probability": (
-                        AUTOMATED_SECOND_REFINEMENT_MAX_CALL_PROBABILITY
-                    ),
-                    "second_refinement_positive_count": len(
-                        second_refinement["positive"]
-                    ),
-                    "second_refinement_negative_count": len(
-                        second_refinement["negative"]
-                    ),
-                    "random_seed": self.random_seed,
-                },
-            }
-
-            model_predictions = []
-            for state in self.image_states:
-                measurements = state["cell_data"][usable_features].apply(
-                    pd.to_numeric, errors="coerce"
-                )
-                prediction, positive_probability = (
-                    model_calls_and_positive_probabilities(
-                        pipeline, measurements,
-                        positive_probability_threshold=self.decision_threshold,
-                    )
-                )
-                centroids = state["centroid_cache"]
-                model_predictions.append({
-                    "x": centroids["x"],
-                    "y": centroids["y"],
-                    "positive": prediction,
-                    "positive_probability": positive_probability,
-                })
-
-            self.signals.finished.emit({
-                "threshold_results": threshold_results,
-                "auto_annotations": auto_annotations,
-                "model_bundle": model_bundle,
-                "model_predictions": model_predictions,
-                "automatic_positive_count": (
-                    len(selected["positive"])
-                    + len(first_refinement["positive"])
-                    + len(second_refinement["positive"])
-                ),
-                "automatic_negative_count": (
-                    len(selected["negative"])
-                    + len(first_refinement["negative"])
-                    + len(second_refinement["negative"])
-                ),
-                "manual_positive_count": manual_positive,
-                "manual_negative_count": manual_negative,
-            })
+            request = self._workflow.send(reviewed_labels)
+        except StopIteration as completed:
+            self.signals.finished.emit(completed.value)
         except Exception:
             self.signals.error.emit(traceback.format_exc())
+        else:
+            self.signals.review_requested.emit(request)
+
+    def cancel_review(self):
+        self._workflow.close()
+
+    def _phenotype(self):
+        threshold_results = []
+        offsets = [0]
+        for state in self.image_states:
+            channel_names = list(state["img"].get_channel_names())
+            if self.channel_name not in channel_names:
+                raise ValueError(
+                    f"{Path(state['image_path']).name} does not contain the "
+                    f"channel '{self.channel_name}'."
+                )
+            channel = state["img"].get_channel(
+                channel_names.index(self.channel_name)
+            )
+            centroids = state["centroid_cache"]
+            result = phenotype_cells_by_threshold(
+                channel=channel,
+                masks=state["segmentation_masks"],
+                nuclear_masks=state.get("nuclear_masks"),
+                cell_data=state["cell_data"],
+                centroid_x=centroids["x"],
+                centroid_y=centroids["y"],
+                intensity_threshold=self.intensity_threshold,
+                positive_pixel_fraction=self.positive_pixel_fraction,
+                compartment=self.compartment,
+                inward_buffer_pixels=self.inward_buffer_pixels,
+            )
+            result.update({
+                "x": centroids["x"],
+                "y": centroids["y"],
+                "channel_name": self.channel_name,
+                "intensity_threshold": self.intensity_threshold,
+                "positive_pixel_fraction": self.positive_pixel_fraction,
+                "compartment": self.compartment,
+                "inward_buffer_pixels": self.inward_buffer_pixels,
+            })
+            threshold_results.append(result)
+            offsets.append(offsets[-1] + len(state["cell_data"]))
+
+        all_fractions = np.concatenate([
+            result["positive_fraction"] for result in threshold_results
+        ])
+        all_fluorescence = np.concatenate([
+            result["mean_intensity"] for result in threshold_results
+        ])
+        excluded_global = {
+            offsets[image_index] + int(row_index)
+            for image_index, row_index in self.excluded_rows
+        }
+        manual_global = {}
+        for item in self.manual_training:
+            global_index = offsets[item["image_index"]] + item["row_index"]
+            manual_global[global_index] = item
+            excluded_global.add(global_index)
+
+        manual_positive = sum(
+            item["label"] == "positive" for item in manual_global.values()
+        )
+        manual_negative = len(manual_global) - manual_positive
+
+        requested_positive = max(
+            AUTOMATED_POSITIVE_TRAINING_COUNT - manual_positive, 0
+        )
+        requested_negative = max(
+            AUTOMATED_NEGATIVE_TRAINING_COUNT - manual_negative, 0
+        )
+        requested_low_negative = int(round(
+            requested_negative
+            * AUTOMATED_LOW_NEGATIVE_TRAINING_COUNT
+            / AUTOMATED_NEGATIVE_TRAINING_COUNT
+        ))
+        requested_low_negative = min(
+            requested_low_negative,
+            AUTOMATED_LOW_NEGATIVE_TRAINING_COUNT,
+        )
+        requested_mid_negative = (
+            requested_negative - requested_low_negative
+        )
+        selected = select_automated_training_indices(
+            all_fractions,
+            positive_pixel_fraction=self.positive_pixel_fraction,
+            low_negative_count=requested_low_negative,
+            mid_negative_count=requested_mid_negative,
+            positive_count=requested_positive,
+            top_positive_fraction=AUTOMATED_TOP_POSITIVE_FRACTION,
+            fluorescence_values=all_fluorescence,
+            excluded_indices=np.asarray(sorted(excluded_global), dtype=np.int64),
+            random_seed=self.random_seed,
+        )
+
+        image_for_global = np.concatenate([
+            np.full(len(state["cell_data"]), image_index, dtype=np.int64)
+            for image_index, state in enumerate(self.image_states)
+        ])
+        row_for_global = np.concatenate([
+            np.arange(len(state["cell_data"]), dtype=np.int64)
+            for state in self.image_states
+        ])
+        auto_annotations = [dict() for _ in self.image_states]
+        review_removals = [dict() for _ in self.image_states]
+        training_references = []
+
+        def add_training_stage(stage, selection, negative_first=False):
+            candidates = []
+            if stage == 0:
+                candidates.extend(
+                    (index, item["label"]) for index, item in manual_global.items()
+                )
+            classes = (
+                ("negative", "positive") if negative_first else ("positive", "negative")
+            )
+            candidates.extend(
+                (int(index), label)
+                for label in classes
+                for index in selection[label]
+            )
+
+            def annotation(global_index, label):
+                image_index = int(image_for_global[global_index])
+                row_index = int(row_for_global[global_index])
+                result = threshold_results[image_index]
+                manual = manual_global.get(global_index)
+                cell_id = (
+                    manual.get("cell_id") if manual is not None else None
+                ) or str(int(result["mask_label"][row_index]))
+                return image_index, {
+                    "cell_id": cell_id,
+                    "label": label,
+                    "centroid_x": float(result["x"][row_index]),
+                    "centroid_y": float(result["y"][row_index]),
+                    "row_index": row_index,
+                    "source": "automated" if manual is None else "manual",
+                }
+
+            labels = [label for _, label in candidates]
+            if self.review_training_labels and candidates:
+                review_cells = []
+                for global_index, label in candidates:
+                    image_index, cell = annotation(global_index, label)
+                    row_index = cell["row_index"]
+                    result = threshold_results[image_index]
+                    review_cells.append({
+                        **cell,
+                        "image_index": image_index,
+                        "mask_label": int(result["mask_label"][row_index]),
+                        "positive_fraction": float(all_fractions[global_index]),
+                        "mean_intensity": float(all_fluorescence[global_index]),
+                    })
+                labels = yield {
+                    "stage": stage,
+                    "cells": review_cells,
+                    "intensity_threshold": self.intensity_threshold,
+                    "previous_positives": sum(
+                        label == "positive" for _, label in training_references
+                    ),
+                    "previous_total": len(training_references),
+                }
+                if len(labels) != len(candidates) or any(
+                    label not in ("positive", "negative", None) for label in labels
+                ):
+                    raise ValueError("Training-label review returned invalid labels.")
+
+            counts = {"positive": 0, "negative": 0}
+            for (global_index, original_label), label in zip(candidates, labels):
+                if label is None:
+                    excluded_global.add(global_index)
+                    image_index, cell = annotation(global_index, original_label)
+                    review_removals[image_index][cell["cell_id"]] = cell["row_index"]
+                    continue
+
+                training_references.append((global_index, label))
+                counts[label] += 1
+                if global_index in manual_global and label == original_label:
+                    continue
+                image_index, cell = annotation(global_index, label)
+                if label != original_label:
+                    cell["source"] = "manual"
+                auto_annotations[image_index][cell["cell_id"]] = cell
+            return counts
+
+        yield from add_training_stage(0, selected, negative_first=True)
+
+        def fit_automated_model(references):
+            rows = []
+            targets = []
+            for global_index, label in references:
+                image_index = int(image_for_global[global_index])
+                row_index = int(row_for_global[global_index])
+                rows.append(
+                    self.image_states[image_index]["cell_data"].iloc[
+                        row_index
+                    ][self.feature_columns]
+                )
+                targets.append(1 if label == "positive" else 0)
+            if set(targets) != {0, 1}:
+                raise ValueError(
+                    "Automated phenotyping requires both positive and "
+                    "negative training cells."
+                )
+
+            training_data = pd.DataFrame(
+                rows, columns=self.feature_columns
+            )
+            pipeline, usable_features = fit_random_forest(
+                training_data=training_data,
+                targets=targets,
+                feature_columns=self.feature_columns,
+                random_seed=self.random_seed,
+            )
+            return pipeline, usable_features, targets
+
+        # Fit the initial set before selecting the first refinement batch.
+        initial_pipeline, initial_features, _ = fit_automated_model(
+            training_references
+        )
+        initial_calls = []
+        initial_positive_probabilities = []
+        for state in self.image_states:
+            measurements = state["cell_data"][initial_features].apply(
+                pd.to_numeric, errors="coerce"
+            )
+            calls, probabilities = model_calls_and_positive_probabilities(
+                initial_pipeline, measurements,
+                positive_probability_threshold=self.decision_threshold,
+            )
+            initial_calls.append(calls)
+            initial_positive_probabilities.append(probabilities)
+
+        first_refinement_excluded = excluded_global | {
+            int(global_index) for global_index, _ in training_references
+        }
+        first_refinement_seed = random_seed_for_stage(
+            1, self.random_seed
+        )
+        first_refinement = select_automated_refinement_indices(
+            predicted_positive=np.concatenate(initial_calls),
+            positive_probabilities=np.concatenate(
+                initial_positive_probabilities
+            ),
+            fluorescence_values=all_fluorescence,
+            positive_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
+            negative_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
+            maximum_call_probability=(
+                AUTOMATED_REFINEMENT_MAX_CALL_PROBABILITY
+            ),
+            fluorescence_tail_fraction=(
+                AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
+            ),
+            excluded_indices=np.asarray(
+                sorted(first_refinement_excluded), dtype=np.int64
+            ),
+            random_seed=first_refinement_seed,
+            allow_partial=self.review_training_labels,
+        )
+        first_counts = yield from add_training_stage(1, first_refinement)
+
+        second_pipeline, second_features, _ = fit_automated_model(
+            training_references
+        )
+        second_calls = []
+        second_positive_probabilities = []
+        for state in self.image_states:
+            measurements = state["cell_data"][second_features].apply(
+                pd.to_numeric, errors="coerce"
+            )
+            calls, probabilities = model_calls_and_positive_probabilities(
+                second_pipeline, measurements,
+                positive_probability_threshold=self.decision_threshold,
+            )
+            second_calls.append(calls)
+            second_positive_probabilities.append(probabilities)
+
+        second_refinement_excluded = excluded_global | {
+            int(global_index) for global_index, _ in training_references
+        }
+        second_refinement_seed = random_seed_for_stage(
+            2, self.random_seed
+        )
+        second_refinement = select_automated_refinement_indices(
+            predicted_positive=np.concatenate(second_calls),
+            positive_probabilities=np.concatenate(
+                second_positive_probabilities
+            ),
+            fluorescence_values=all_fluorescence,
+            positive_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
+            negative_count=AUTOMATED_REFINEMENT_TRAINING_COUNT,
+            maximum_call_probability=(
+                AUTOMATED_SECOND_REFINEMENT_MAX_CALL_PROBABILITY
+            ),
+            fluorescence_tail_fraction=(
+                AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
+            ),
+            excluded_indices=np.asarray(
+                sorted(second_refinement_excluded), dtype=np.int64
+            ),
+            random_seed=second_refinement_seed,
+            allow_partial=self.review_training_labels,
+        )
+        second_counts = yield from add_training_stage(2, second_refinement)
+
+        pipeline, usable_features, targets = fit_automated_model(
+            training_references
+        )
+        model_bundle = {
+            "format": MODEL_FORMAT,
+            "version": MODEL_VERSION,
+            "phenotype_name": self.phenotype_name,
+            "feature_columns": usable_features,
+            "algorithm": RANDOM_FOREST_ALGORITHM,
+            "training_samples": len(targets),
+            "decision_threshold": self.decision_threshold,
+            "feature_selection": "user",
+            "pipeline": pipeline,
+            "automated": {
+                "channel_name": self.channel_name,
+                "intensity_threshold": self.intensity_threshold,
+                "intensity_threshold_scope": "all_loaded_images",
+                "positive_pixel_fraction": self.positive_pixel_fraction,
+                "compartment": self.compartment,
+                "inward_buffer_pixels": self.inward_buffer_pixels,
+                "negative_low_fluorescence_fraction": 0.50,
+                "negative_mid_fluorescence_range": [0.51, 0.80],
+                "top_positive_fraction": AUTOMATED_TOP_POSITIVE_FRACTION,
+                "refinement_max_call_probability": (
+                    AUTOMATED_REFINEMENT_MAX_CALL_PROBABILITY
+                ),
+                "refinement_fluorescence_tail_fraction": (
+                    AUTOMATED_REFINEMENT_FLUORESCENCE_FRACTION
+                ),
+                "refinement_positive_count": first_counts["positive"],
+                "refinement_negative_count": first_counts["negative"],
+                "second_refinement_max_call_probability": (
+                    AUTOMATED_SECOND_REFINEMENT_MAX_CALL_PROBABILITY
+                ),
+                "second_refinement_positive_count": second_counts["positive"],
+                "second_refinement_negative_count": second_counts["negative"],
+                "random_seed": self.random_seed,
+            },
+        }
+
+        def predict_cells(state, rows=slice(None)):
+            measurements = state["cell_data"].iloc[rows][usable_features]
+            calls, probabilities = model_calls_and_positive_probabilities(
+                pipeline, measurements,
+                positive_probability_threshold=self.decision_threshold,
+            )
+            centroids = state["centroid_cache"]
+            return {
+                "x": centroids["x"][rows],
+                "y": centroids["y"][rows],
+                "positive": calls,
+                "positive_probability": probabilities,
+            }
+
+        if self.preview_field is not None:
+            image_index, rect = self.preview_field
+            state = self.image_states[image_index]
+            rows = fov_cell_rows(state["centroid_cache"], rect)
+            return {
+                "preview_field": self.preview_field,
+                "predictions": {**predict_cells(state, rows), "row_indices": rows},
+                "phenotype_name": self.phenotype_name,
+                "training_samples": len(targets),
+            }
+
+        automatic_counts = {"positive": 0, "negative": 0}
+        for annotations in auto_annotations:
+            for cell in annotations.values():
+                if cell["source"] == "automated":
+                    automatic_counts[cell["label"]] += 1
+        total_positives = sum(targets)
+
+        return {
+            "threshold_results": threshold_results,
+            "auto_annotations": auto_annotations,
+            "review_removals": review_removals,
+            "model_bundle": model_bundle,
+            "model_predictions": [
+                predict_cells(state) for state in self.image_states
+            ],
+            "automatic_positive_count": automatic_counts["positive"],
+            "automatic_negative_count": automatic_counts["negative"],
+            "manual_positive_count": total_positives - automatic_counts["positive"],
+            "manual_negative_count": len(targets) - total_positives - automatic_counts["negative"],
+        }
 
 
 class OrbitFOVViewer(QWidget):
@@ -1078,10 +1142,14 @@ class OrbitFOVViewer(QWidget):
         self.selected_feature_columns = []
         self.released_generated_segmentations = {}
         self.automated_worker = None
-        self.automated_threshold_ranges = {}
+        self.automated_preview = None
+        self.automated_threshold_calibrations = {}
         self.automated_threshold_errors = {}
-        self.automated_threshold_range_worker = None
+        self.automated_threshold_calibration_worker = None
         self.automated_edit_mode = False
+        self.exact_intensity_percentiles = {}
+        self._threshold_sampled_fov = None
+        self._threshold_fov_samples = None
         self.threshold_intensity_value = None
         self.threshold_channel_name = None
         self.threshold_worker = None
@@ -1152,8 +1220,8 @@ class OrbitFOVViewer(QWidget):
         self.channel_dropdown.currentIndexChanged.connect(self.on_channel_changed)
         self.channel_dropdown.setEnabled(False)
         self.color_dropdown = QComboBox()
-        self.color_dropdown.addItems(COLOR_MAPS.keys())
-        self.color_dropdown.setCurrentText("Green")
+        self.color_dropdown.addItems(NAPARI_COLORMAPS.keys())
+        self.color_dropdown.setCurrentText(DEFAULT_DISPLAY_COLOR)
         self.color_dropdown.currentTextChanged.connect(self.update_display)
         self.color_dropdown.currentTextChanged.connect(
             self.refresh_overview_from_cache
@@ -1166,10 +1234,14 @@ class OrbitFOVViewer(QWidget):
             self.refresh_overview_from_cache
         )
         self.dapi_checkbox.setEnabled(False)
-        self.segmentation_checkbox = QCheckBox("Segmentation")
+        self.segmentation_checkbox = QCheckBox("Membrane outlines")
         self.segmentation_checkbox.setChecked(True)
         self.segmentation_checkbox.stateChanged.connect(self.update_display)
         self.segmentation_checkbox.setEnabled(False)
+        self.nuclear_segmentation_checkbox = QCheckBox("Nuclear masks")
+        self.nuclear_segmentation_checkbox.setChecked(True)
+        self.nuclear_segmentation_checkbox.setEnabled(False)
+        self.nuclear_segmentation_checkbox.toggled.connect(self.update_display)
         self.overview_checkbox = QCheckBox("Overview")
         self.overview_checkbox.setChecked(True)
         self.overview_checkbox.setToolTip(
@@ -1330,6 +1402,7 @@ class OrbitFOVViewer(QWidget):
         )
 
         self.threshold_intensity_label = QLabel("Intensity threshold: —")
+        self.threshold_intensity_label.setWordWrap(True)
         self.threshold_intensity_slider = QSlider(Qt.Horizontal)
         self.threshold_intensity_slider.setRange(0, 1000)
         self.threshold_intensity_slider.setValue(500)
@@ -1453,7 +1526,10 @@ class OrbitFOVViewer(QWidget):
         threshold_layout.addWidget(self.threshold_intensity_histogram_label)
         threshold_layout.addWidget(self.threshold_intensity_histogram)
         threshold_layout.addWidget(self.threshold_intensity_label)
-        threshold_layout.addWidget(self.threshold_intensity_slider)
+        self.threshold_intensity_input = QLineEdit()
+        threshold_layout.addLayout(self._intensity_slider_row(
+            self.threshold_intensity_slider, self.threshold_intensity_input
+        ))
         threshold_layout.addSpacing(8)
         threshold_layout.addWidget(self.threshold_fraction_histogram_label)
         threshold_layout.addWidget(self.threshold_fraction_histogram)
@@ -1521,6 +1597,12 @@ class OrbitFOVViewer(QWidget):
         automated_default_panel = QGroupBox("Automated Phenotyping")
         automated_default_layout = QVBoxLayout()
         automated_default_layout.addWidget(self.auto_phenotype_button)
+        self.automated_preview_button = self._phenotype_preview_button(
+            reset_annotations=True
+        )
+        automated_default_layout.addWidget(self.automated_preview_button)
+        self.automated_review_checkbox = QCheckBox("Quality control training labels")
+        automated_default_layout.addWidget(self.automated_review_checkbox)
         automated_default_layout.addWidget(self.automated_status_label)
         automated_default_layout.addWidget(
             self.automated_default_feature_selection_button
@@ -1547,8 +1629,9 @@ class OrbitFOVViewer(QWidget):
         automated_default_page_layout.addWidget(automated_default_panel)
 
         self.automated_intensity_label = QLabel(
-            "Intensity threshold: 66% of all loaded images' range"
+            "Intensity percentile across all loaded images"
         )
+        self.automated_intensity_label.setWordWrap(True)
         self.automated_intensity_slider = QSlider(Qt.Horizontal)
         self.automated_intensity_slider.setRange(0, 1000)
         self.automated_intensity_slider.setValue(
@@ -1614,7 +1697,10 @@ class OrbitFOVViewer(QWidget):
             self.automated_threshold_mask_button
         )
         automated_threshold_layout.addWidget(self.automated_intensity_label)
-        automated_threshold_layout.addWidget(self.automated_intensity_slider)
+        self.automated_intensity_input = QLineEdit()
+        automated_threshold_layout.addLayout(self._intensity_slider_row(
+            self.automated_intensity_slider, self.automated_intensity_input
+        ))
         automated_threshold_layout.addWidget(self.automated_percent_label)
         automated_threshold_layout.addWidget(self.automated_percent_slider)
         automated_threshold_layout.addWidget(QLabel("Positive-pixel denominator:"))
@@ -1757,6 +1843,18 @@ class OrbitFOVViewer(QWidget):
             self.automated_edit_model_negative_count_label
         )
         automated_edit_model_layout.addWidget(self.rephenotype_button)
+        self.automated_edit_preview_button = self._phenotype_preview_button(
+            reset_annotations=False
+        )
+        automated_edit_model_layout.addWidget(self.automated_edit_preview_button)
+        self.automated_edit_review_checkbox = QCheckBox("Quality control training labels")
+        self.automated_review_checkbox.toggled.connect(
+            self.automated_edit_review_checkbox.setChecked
+        )
+        self.automated_edit_review_checkbox.toggled.connect(
+            self.automated_review_checkbox.setChecked
+        )
+        automated_edit_model_layout.addWidget(self.automated_edit_review_checkbox)
         automated_edit_model_panel.setLayout(automated_edit_model_layout)
 
         automated_edit_content = QWidget()
@@ -1768,7 +1866,13 @@ class OrbitFOVViewer(QWidget):
         automated_edit_layout.addStretch()
         automated_edit_scroll = QScrollArea()
         automated_edit_scroll.setWidgetResizable(True)
+        automated_edit_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         automated_edit_scroll.setWidget(automated_edit_content)
+        edit_panel_width = (
+            automated_edit_content.minimumSizeHint().width()
+            + 2 * automated_edit_scroll.frameWidth()
+            + automated_edit_scroll.style().pixelMetric(QStyle.PM_ScrollBarExtent)
+        )
 
         self.automated_panel_stack = QStackedWidget()
         self.automated_panel_stack.addWidget(automated_default_page)
@@ -1820,32 +1924,9 @@ class OrbitFOVViewer(QWidget):
         self.segmenting_marker_scroll.setWidget(
             self.segmenting_marker_content
         )
-        self.segmenting_membrane_width_label = QLabel(
-            cellpose_membrane_width_label(
-                DEFAULT_CELLPOSE_MEMBRANE_WIDTH_SLIDER_VALUE
-            )
-        )
-        self.segmenting_membrane_width_slider = QSlider(Qt.Horizontal)
-        self.segmenting_membrane_width_slider.setRange(
-            0, MAXIMUM_INWARD_BUFFER_SLIDER_VALUE
-        )
-        self.segmenting_membrane_width_slider.setSingleStep(1)
-        self.segmenting_membrane_width_slider.setPageStep(5)
-        self.segmenting_membrane_width_slider.setValue(
-            DEFAULT_CELLPOSE_MEMBRANE_WIDTH_SLIDER_VALUE
-        )
-        self.segmenting_membrane_width_slider.setToolTip(
-            "Width of the outer cell band used for per-channel membrane "
-            "measurements, from 0.0 to 5.0 µm in 0.1 µm steps. This "
-            "changes compartment measurements but not Cellpose cell masks."
-        )
-        self.segmenting_membrane_width_slider.valueChanged.connect(
-            self.cellpose_membrane_width_changed
-        )
-        self.preview_segment_button = QPushButton("Preview Current FOV (CPU)")
+        self.preview_segment_button = QPushButton("Preview Current FOV")
         self.preview_segment_button.setToolTip(
-            "Segment only the displayed field on CPU and show the result without "
-            "changing project data."
+            "Segment the displayed field for review. Uses CUDA when available."
         )
         self.preview_segment_button.clicked.connect(
             self.start_cellpose_fov_preview
@@ -1893,8 +1974,6 @@ class OrbitFOVViewer(QWidget):
         segmenting_layout.addSpacing(6)
         segmenting_layout.addWidget(QLabel("Membrane-guiding markers:"))
         segmenting_layout.addWidget(self.segmenting_marker_scroll, stretch=1)
-        segmenting_layout.addWidget(self.segmenting_membrane_width_label)
-        segmenting_layout.addWidget(self.segmenting_membrane_width_slider)
         segmenting_layout.addWidget(self.preview_segment_button)
         segmenting_layout.addLayout(preview_decision_layout)
         segmenting_layout.addWidget(self.segment_button)
@@ -1908,8 +1987,9 @@ class OrbitFOVViewer(QWidget):
         segmenting_page_layout.addWidget(segmenting_panel)
 
         self.right_panel_stack = QStackedWidget()
-        self.right_panel_stack.setMinimumWidth(220)
-        self.right_panel_stack.setMaximumWidth(500)
+        panel_width = max(440, edit_panel_width)
+        self.right_panel_stack.setMinimumWidth(panel_width)
+        self.right_panel_stack.setMaximumWidth(max(500, panel_width))
         self.right_panel_stack.addWidget(segmenting_page)
         self.right_panel_stack.addWidget(random_forest_page)
         self.right_panel_stack.addWidget(threshold_page)
@@ -1924,7 +2004,8 @@ class OrbitFOVViewer(QWidget):
         toolbar.addSpacing(20)
         for widget in (
             self.channel_dropdown, self.color_dropdown, self.dapi_checkbox,
-            self.segmentation_checkbox, self.overview_checkbox,
+            self.segmentation_checkbox, self.nuclear_segmentation_checkbox,
+            self.overview_checkbox,
         ):
             toolbar.addWidget(widget)
 
@@ -2120,6 +2201,45 @@ class OrbitFOVViewer(QWidget):
             widget.blockSignals(False)
         self.update_display()
 
+    def _intensity_slider_row(self, slider, field):
+        field.setAccessibleName("Intensity percentile")
+        field.setToolTip("Enter a percentile from 0 to 100, then press Enter.")
+        field.setPlaceholderText("Percentile")
+        field.setFixedWidth(max(
+            128, field.fontMetrics().horizontalAdvance("-0.0000000000") + 16
+        ))
+        field.editingFinished.connect(lambda: self._commit_exact_intensity(field))
+        row = QHBoxLayout()
+        row.addWidget(slider, stretch=1)
+        row.addWidget(field)
+        return row
+
+    def _commit_exact_intensity(self, field):
+        if not field.isModified():
+            return
+        field.setModified(False)
+        try:
+            value = float(field.text())
+        except ValueError:
+            value = float("nan")
+        if not 0 <= value <= 100:
+            self._sync_intensity_inputs()
+            self.status_label.setText("Enter an intensity percentile between 0 and 100.")
+            return
+        self.exact_intensity_percentiles[self.channel_dropdown.currentText()] = value
+        self._refresh_after_intensity_change()
+
+    def _sync_intensity_inputs(self):
+        channel_name = self.channel_dropdown.currentText()
+        slider = self.threshold_intensity_slider
+        percentile = self.exact_intensity_percentiles.get(
+            channel_name, 100 * slider.value() / slider.maximum()
+        )
+        text = repr(float(percentile)) if self.threshold_intensity_value is not None else ""
+        for field in (self.threshold_intensity_input, self.automated_intensity_input):
+            if not (field.hasFocus() and field.isModified()):
+                field.setText(text)
+
     def sync_automated_threshold_controls_from_master(self):
         pairs = (
             (self.automated_intensity_slider, self.threshold_intensity_slider),
@@ -2161,19 +2281,7 @@ class OrbitFOVViewer(QWidget):
         self.threshold_intensity_slider.blockSignals(True)
         self.threshold_intensity_slider.setValue(value)
         self.threshold_intensity_slider.blockSignals(False)
-        if self.current_fov is not None:
-            self._update_threshold_value(invalidate=True)
-            self.automated_intensity_label.setText(
-                self.threshold_intensity_label.text()
-            )
-        else:
-            self.automated_intensity_label.setText(
-                f"Intensity threshold: {value / 10:.1f}% of all loaded images' range"
-            )
-        self.automated_edit_status_label.setText(
-            "Threshold settings changed. Click Re-Phenotype to apply."
-        )
-        self.update_display()
+        self.threshold_slider_changed()
 
     def automated_percent_changed(self, value):
         self.threshold_percent_slider.blockSignals(True)
@@ -2241,6 +2349,7 @@ class OrbitFOVViewer(QWidget):
         self.update_display()
 
     def open_automated_edit(self):
+        self.clear_automated_preview()
         self.automated_edit_mode = True
         self.automated_panel_stack.setCurrentIndex(1)
         self.sync_automated_threshold_controls_from_master()
@@ -2357,13 +2466,6 @@ class OrbitFOVViewer(QWidget):
             if checkbox.isChecked()
         ]
 
-    def selected_cellpose_membrane_width_um(self):
-        if not hasattr(self, "segmenting_membrane_width_slider"):
-            return DEFAULT_MEMBRANE_COMPARTMENT_WIDTH_UM
-        return buffer_microns_from_slider(
-            self.segmenting_membrane_width_slider.value()
-        )
-
     def refresh_cellpose_marker_list(self):
         """Rebuild shared nuclear and membrane channel controls."""
         if not hasattr(self, "segmenting_marker_layout"):
@@ -2473,21 +2575,15 @@ class OrbitFOVViewer(QWidget):
         self.update_segmentation_controls()
         self.update_display()
 
-    def cellpose_membrane_width_changed(self, value):
-        self.cellpose_preview = None
-        self.segmenting_membrane_width_label.setText(
-            cellpose_membrane_width_label(value)
-        )
-        self.segmenting_status_label.setText(
-            "Membrane and nucleus measurements will use a "
-            f"{buffer_microns_from_slider(value):.1f} µm membrane width."
-        )
-        self.update_segmentation_controls()
-        self.update_display()
-
     def update_segmentation_controls(self):
         if not hasattr(self, "segment_button"):
             return
+        self.nuclear_segmentation_checkbox.setEnabled(
+            not self.is_loading and (
+                self._current_nuclear_masks() is not None
+                or self.cellpose_preview is not None
+            )
+        )
         gpu_ready = self.cuda_gpu_available is True
         ready = (
             gpu_ready
@@ -2536,11 +2632,6 @@ class OrbitFOVViewer(QWidget):
         self.segmenting_nuclear_channel_dropdown.setEnabled(
             marker_selection_ready and self.cellpose_worker is None
         )
-        self.segmenting_membrane_width_slider.setEnabled(
-            marker_selection_ready
-            and self.cellpose_worker is None
-            and self.cellpose_preview_worker is None
-        )
         for checkbox in self.segmenting_marker_checkboxes:
             checkbox.setEnabled(marker_selection_ready)
         self.segment_dapi_positive_fovs_checkbox.setEnabled(
@@ -2581,15 +2672,13 @@ class OrbitFOVViewer(QWidget):
             self.current_x0,
             height,
             width,
-            membrane_width_um=self.selected_cellpose_membrane_width_um(),
         )
         worker.signals.finished.connect(self.on_cellpose_fov_preview_finished)
         worker.signals.error.connect(self.on_cellpose_fov_preview_error)
         self.cellpose_preview_worker = worker
-        self.segmenting_status_label.setText(
-            "Segmenting the current FOV on CPU for preview…"
-        )
-        self.set_loading(True, "Previewing current-FOV segmentation on CPU…")
+        message = "Previewing current-FOV segmentation…"
+        self.segmenting_status_label.setText(message)
+        self.set_loading(True, message)
         self.thread_pool.start(worker)
 
     def on_cellpose_fov_preview_finished(self, preview):
@@ -2604,14 +2693,10 @@ class OrbitFOVViewer(QWidget):
         self.cellpose_preview = preview
         self.segmentation_checkbox.setChecked(True)
         self.segmentation_checkbox.setEnabled(True)
-        membrane_width_um = preview.get(
-            "membrane_width_um",
-            DEFAULT_MEMBRANE_COMPARTMENT_WIDTH_UM,
-        )
+        device = "GPU" if preview["compute_device"] == "cuda" else "CPU"
         message = (
-            f"Preview: {preview['cell_count']:,} cells in the current FOV. "
-            f"Compartments use a {membrane_width_um:.1f} µm "
-            "membrane width. Accept to replace this region, or discard it."
+            f"Preview: {preview['cell_count']:,} cells in the current FOV ({device}). "
+            "Accept to replace this region, or discard the preview."
         )
         self.segmenting_status_label.setText(message)
         self.set_loading(False, message)
@@ -2620,8 +2705,8 @@ class OrbitFOVViewer(QWidget):
     def on_cellpose_fov_preview_error(self, error_message):
         self.cellpose_preview_worker = None
         self.cellpose_preview = None
-        self.segmenting_status_label.setText("Current-FOV CPU preview failed.")
-        self.set_loading(False, "Current-FOV CPU preview failed.")
+        self.segmenting_status_label.setText("Current-FOV segmentation preview failed.")
+        self.set_loading(False, "Current-FOV segmentation preview failed.")
         QMessageBox.warning(self, "Could not preview segmentation", error_message)
 
     def discard_cellpose_fov_preview(self):
@@ -2643,21 +2728,28 @@ class OrbitFOVViewer(QWidget):
         released_handles = False
         try:
             _channels, image_height, image_width = self.img.get_shape()
-            merged_masks, merged_cells = merge_fov_segmentation(
-                preview=preview,
-                image_shape=(image_height, image_width),
-                existing_masks=self.segmentation_masks,
-                existing_cell_data=self.cell_data,
-            )
-            self._release_generated_mask_handles()
-            released_handles = True
-            cell_path, mask_path = save_segmentation_outputs(
-                self.image_path,
-                merged_masks,
-                merged_cells,
-                preview.get("marker_names", ()),
-                preview.get("nuclear_channel_name"),
-            )
+            image_shape = image_height, image_width
+            with segmentation_merge_buffers(
+                image_shape, Path(self.image_path).parent
+            ) as buffers:
+                merged_masks, merged_cells, merged_nuclei = merge_fov_segmentation(
+                    preview=preview,
+                    image_shape=image_shape,
+                    existing_masks=self.segmentation_masks,
+                    existing_cell_data=self.cell_data,
+                    existing_nuclear_masks=self._current_nuclear_masks(),
+                    output_masks=buffers,
+                )
+                released_handles = True
+                self._release_generated_mask_handles()
+                cell_path, mask_path = save_segmentation_outputs(
+                    self.image_path,
+                    merged_masks,
+                    merged_cells,
+                    preview.get("marker_names", ()),
+                    preview.get("nuclear_channel_name"),
+                    nuclear_masks=merged_nuclei,
+                )
             self._restore_released_segmentations()
             released_handles = False
             cell_data, masks, cell_path, mask_path = self._read_segmentation(
@@ -2667,23 +2759,21 @@ class OrbitFOVViewer(QWidget):
             metadata = {
                 "marker_names": list(preview.get("marker_names", ())),
                 "nuclear_channel_name": preview.get("nuclear_channel_name"),
-                "membrane_width_um": preview.get(
-                    "membrane_width_um",
-                    DEFAULT_MEMBRANE_COMPARTMENT_WIDTH_UM,
-                ),
+                "compartments": "separate_cellpose_masks",
                 "model_name": preview.get("model_name", CELLPOSE_SAM_MODEL),
-                "scope": "accepted_current_fov_cpu",
+                "scope": "accepted_current_fov",
                 "accepted_fov": {
                     key: int(preview[key])
                     for key in ("x0", "y0", "width", "height")
                 },
-                "compute_device": "cpu",
+                "compute_device": preview["compute_device"],
             }
             state.update({
                 "cell_data_path": cell_path,
                 "segmentation_mask_path": mask_path,
                 "cell_data": cell_data,
                 "segmentation_masks": masks,
+                "nuclear_masks": read_nuclear_mask(mask_path, masks.shape),
                 "cellpose_metadata": metadata,
                 "annotations": {},
                 "centroid_cache": None,
@@ -2804,6 +2894,7 @@ class OrbitFOVViewer(QWidget):
                     destination_directory=destination,
                     image_path=state["image_path"],
                     masks=state["segmentation_masks"],
+                    nuclear_masks=state.get("nuclear_masks"),
                     cell_data=state["cell_data"],
                     marker_names=metadata.get("marker_names", ()),
                     nuclear_channel_name=metadata.get(
@@ -2845,11 +2936,11 @@ class OrbitFOVViewer(QWidget):
                 state.get("cell_data_path"),
                 current_path,
             )
-            try:
-                masks._mmap.close()
-            except Exception:
-                pass
-            state["segmentation_masks"] = None
+            for key in ("segmentation_masks", "nuclear_masks"):
+                mmap = getattr(state.get(key), "_mmap", None)
+                if mmap is not None:
+                    mmap.close()
+                state[key] = None
             if image_index == self.current_image_index:
                 self.segmentation_masks = None
 
@@ -2864,11 +2955,13 @@ class OrbitFOVViewer(QWidget):
                     mask_path,
                     self.loaded_images[image_index]["img"],
                 )
+                nuclear_masks = read_nuclear_mask(mask_path, masks.shape)
             except Exception:
                 continue
             self.loaded_images[image_index].update({
                 "cell_data": cell_data,
                 "segmentation_masks": masks,
+                "nuclear_masks": nuclear_masks,
                 "cell_data_path": cell_path,
                 "segmentation_mask_path": mask_path,
             })
@@ -2927,7 +3020,6 @@ class OrbitFOVViewer(QWidget):
             image_paths=[state["image_path"] for state in self.loaded_images],
             marker_names=marker_names,
             nuclear_channel_name=nuclear_channel_name,
-            membrane_width_um=self.selected_cellpose_membrane_width_um(),
             pixel_size_um=DEFAULT_PIXEL_SIZE_UM,
             fov_size=DEFAULT_SEGMENTATION_FOV_SIZE,
             dapi_positive_only=(
@@ -3000,15 +3092,13 @@ class OrbitFOVViewer(QWidget):
                     "segmentation_mask_path": mask_path,
                     "cell_data": cell_data,
                     "segmentation_masks": masks,
+                    "nuclear_masks": read_nuclear_mask(mask_path, masks.shape),
                     "cellpose_metadata": {
                         "marker_names": list(result.get("marker_names", ())),
                         "nuclear_channel_name": result.get(
                             "nuclear_channel_name"
                         ),
-                        "membrane_width_um": result.get(
-                            "membrane_width_um",
-                            DEFAULT_MEMBRANE_COMPARTMENT_WIDTH_UM,
-                        ),
+                        "compartments": result.get("compartments"),
                         "model_name": result.get(
                             "model_name", CELLPOSE_SAM_MODEL
                         ),
@@ -3068,8 +3158,7 @@ class OrbitFOVViewer(QWidget):
             message = (
                 f"Cellpose-SAM replaced segmentation for "
                 f"{len(results)} image(s), producing {total_cells:,} cells "
-                f"with a {self.selected_cellpose_membrane_width_um():.1f} µm "
-                "membrane measurement width."
+                "with separately segmented nuclear compartments."
             )
             self.segmenting_status_label.setText(message)
             self.cellpose_worker = None
@@ -3115,6 +3204,7 @@ class OrbitFOVViewer(QWidget):
         self.random_forest_tool_action.setChecked(tool == "random_forest")
         self.threshold_tool_action.setChecked(threshold_mode)
         self.automated_tool_action.setChecked(automated_mode)
+        self.clear_automated_preview()
         if automated_mode:
             self.automated_edit_mode = False
             self.automated_panel_stack.setCurrentIndex(0)
@@ -3140,6 +3230,7 @@ class OrbitFOVViewer(QWidget):
             self.assistant_widget.set_message(TOOL_GUIDANCE[tool])
 
     def _invalidate_threshold_predictions(self):
+        self.clear_automated_preview()
         for state in self.loaded_images:
             state["threshold_predictions"] = None
         self.update_threshold_prediction_counts()
@@ -3304,30 +3395,30 @@ class OrbitFOVViewer(QWidget):
             tuple(id(state["img"]) for state in self.loaded_images),
         )
 
-    def _request_automated_threshold_range(self):
+    def _request_automated_threshold_calibration(self):
         key = self._automated_threshold_key()
         if (
             not self.loaded_images
-            or key in self.automated_threshold_ranges
+            or key in self.automated_threshold_calibrations
             or key in self.automated_threshold_errors
-            or self.automated_threshold_range_worker is not None
+            or self.automated_threshold_calibration_worker is not None
         ):
             return
-        worker = AutomatedThresholdRangeWorker(
+        worker = AutomatedThresholdCalibrationWorker(
             key, [state["img"] for state in self.loaded_images], key[0]
         )
-        worker.signals.finished.connect(self.on_automated_threshold_range_ready)
-        worker.signals.error.connect(self.on_automated_threshold_range_error)
-        self.automated_threshold_range_worker = worker
+        worker.signals.finished.connect(self.on_automated_threshold_calibration_ready)
+        worker.signals.error.connect(self.on_automated_threshold_calibration_error)
+        self.automated_threshold_calibration_worker = worker
         self.automated_status_label.setText(
             "Calibrating intensity across all loaded images…"
         )
         self.thread_pool.start(worker)
 
-    def on_automated_threshold_range_ready(self, result):
-        self.automated_threshold_range_worker = None
+    def on_automated_threshold_calibration_ready(self, result):
+        self.automated_threshold_calibration_worker = None
         if result["key"] == self._automated_threshold_key():
-            self.automated_threshold_ranges[result["key"]] = result["range"]
+            self.automated_threshold_calibrations[result["key"]] = result["samples"]
             if not self.is_loading:
                 self.automated_status_label.setText(
                     "Intensity calibrated across all loaded images."
@@ -3337,8 +3428,8 @@ class OrbitFOVViewer(QWidget):
             self.update_automated_controls()
             self.update_display()
 
-    def on_automated_threshold_range_error(self, result):
-        self.automated_threshold_range_worker = None
+    def on_automated_threshold_calibration_error(self, result):
+        self.automated_threshold_calibration_worker = None
         if result["key"] == self._automated_threshold_key():
             self.automated_threshold_errors[result["key"]] = result["error"]
             self.status_label.setText(result["error"])
@@ -3350,68 +3441,70 @@ class OrbitFOVViewer(QWidget):
             self.update_automated_controls()
 
     def _update_threshold_value(self, invalidate=True):
+        channel_name = self.channel_dropdown.currentText()
+        samples = None
         if self.active_tool == "automated" and self.loaded_images:
             key = self._automated_threshold_key()
-            intensity_range = self.automated_threshold_ranges.get(key)
-            self.threshold_channel_name = key[0]
-            if intensity_range is None:
-                self.threshold_intensity_value = None
+            samples = self.automated_threshold_calibrations.get(key)
+            scope = "all loaded images"
+            if samples is None:
                 message = (
-                    "Intensity threshold: unavailable for the loaded images"
+                    "Intensity threshold unavailable"
                     if key in self.automated_threshold_errors else
-                    "Intensity threshold: calculating across all loaded images…"
+                    "Calibrating intensity across all loaded images…"
                 )
-                self.threshold_intensity_label.setText(message)
-                self.automated_intensity_label.setText(message)
-                self._request_automated_threshold_range()
-            else:
-                self.threshold_intensity_value = intensity_threshold_from_range(
-                    intensity_range,
-                    self.threshold_intensity_slider.value(),
-                    self.threshold_intensity_slider.maximum(),
-                )
-                position = (
-                    100 * self.threshold_intensity_slider.value()
-                    / self.threshold_intensity_slider.maximum()
-                )
-                message = (
-                    f"Intensity threshold: {self.threshold_intensity_value:.6g} "
-                    f"({position:.1f}% of all loaded images' range)"
-                )
-                self.threshold_intensity_label.setText(message)
-                self.automated_intensity_label.setText(message)
-            if invalidate:
-                self._invalidate_threshold_predictions()
-            return
-        if self.current_fov is None:
-            self.threshold_intensity_value = None
-            self.threshold_channel_name = None
-            self.threshold_intensity_label.setText("Intensity threshold: —")
-            return
-        self.threshold_intensity_value = intensity_threshold_from_slider(
-            self.current_fov,
-            self.threshold_intensity_slider.value(),
-            self.threshold_intensity_slider.maximum(),
+                self._request_automated_threshold_calibration()
+        elif self.current_fov is not None:
+            if self._threshold_sampled_fov is not self.current_fov:
+                self._threshold_fov_samples = display_intensity_samples(self.current_fov)
+                self._threshold_sampled_fov = self.current_fov
+            samples = self._threshold_fov_samples
+            scope = "current FOV"
+        else:
+            message = "Intensity threshold: —"
+
+        self.threshold_channel_name = (
+            channel_name if self.current_fov is not None else None
         )
-        self.threshold_channel_name = self.channel_dropdown.currentText()
-        normalized_percent = (
-            100
-            * self.threshold_intensity_slider.value()
-            / self.threshold_intensity_slider.maximum()
-        )
-        self.threshold_intensity_label.setText(
-            f"Intensity threshold: {self.threshold_intensity_value:.6g} "
-            f"({normalized_percent:.1f}% of display range)"
-        )
+        self.threshold_intensity_value = None
+        if samples is not None:
+            slider = self.threshold_intensity_slider
+            exact = self.exact_intensity_percentiles.get(channel_name)
+            percentile = 100 * slider.value() / slider.maximum()
+            if exact is not None:
+                percentile = exact
+                position = round(percentile * slider.maximum() / 100)
+                for control in (slider, self.automated_intensity_slider):
+                    control.blockSignals(True)
+                    control.setValue(position)
+                    control.blockSignals(False)
+            self.threshold_intensity_value = intensity_at_percentile(samples, percentile)
+            message = (
+                f"Intensity percentile of {scope} "
+                f"(cutoff {self.threshold_intensity_value:.6g})"
+            )
+
+        self.threshold_intensity_label.setText(message)
+        self.automated_intensity_label.setText(message)
+        self._sync_intensity_inputs()
         if invalidate:
             self._invalidate_threshold_predictions()
 
-    def threshold_slider_changed(self):
+    def _refresh_after_intensity_change(self):
         if self.current_fov is not None:
             self._update_threshold_value(invalidate=True)
-        self._update_threshold_histogram_markers()
-        self.request_threshold_histogram_refresh(delay_ms=300)
+        if self.active_tool == "automated":
+            self.automated_edit_status_label.setText(
+                "Threshold settings changed. Click Re-Phenotype to apply."
+            )
+        else:
+            self._update_threshold_histogram_markers()
+            self.request_threshold_histogram_refresh(delay_ms=300)
         self.update_display()
+
+    def threshold_slider_changed(self):
+        self.exact_intensity_percentiles.pop(self.channel_dropdown.currentText(), None)
+        self._refresh_after_intensity_change()
 
     def threshold_percent_changed(self, value):
         self.threshold_percent_label.setText(
@@ -3490,6 +3583,7 @@ class OrbitFOVViewer(QWidget):
 
     def set_loading(self, loading: bool, message: str = ""):
         if loading:
+            self.clear_automated_preview()
             self.cancel_cell_probability_hover()
         self.is_loading = loading
         self.status_label.setText(message)
@@ -3591,8 +3685,10 @@ class OrbitFOVViewer(QWidget):
             cell_data, masks, cell_path, mask_path = self._read_segmentation(
                 cell_path, mask_path, self.img
             )
+            nuclear_masks = read_nuclear_mask(mask_path, masks.shape)
             self.cell_data = cell_data
             self.segmentation_masks = masks
+            self.loaded_images[self.current_image_index]["nuclear_masks"] = nuclear_masks
             self.cell_data_path = cell_path
             self.segmentation_mask_path = mask_path
             self.annotations.clear()
@@ -3651,13 +3747,20 @@ class OrbitFOVViewer(QWidget):
                 "fov_generator": RandomFOVGenerator(image),
                 "cell_data": cell_data,
                 "segmentation_masks": masks,
+                "nuclear_masks": (
+                    read_nuclear_mask(mask_path, masks.shape) if mask_path else None
+                ),
                 "cellpose_metadata": None,
                 "annotations": {},
                 "current_y0": None,
                 "current_x0": None,
                 "current_fov": None,
                 "current_dapi_fov": None,
-                "channel_index": 0,
+                "channel_index": next(
+                    (index for index, name in enumerate(image.get_channel_names())
+                     if not is_dapi_channel(name)),
+                    0,
+                ),
                 "overview_cache": {},
                 "centroid_cache": None,
                 "mask_label_row_cache": None,
@@ -3677,9 +3780,13 @@ class OrbitFOVViewer(QWidget):
         try:
             # Keep large, uncompressed masks on disk when possible so adding
             # several images does not require loading every mask into RAM.
-            masks = np.squeeze(tifffile.memmap(mask_path))
+            masks = tifffile.memmap(mask_path, series=0, mode="r")
+            if masks.ndim != 2:
+                masks = np.squeeze(masks)
         except (ValueError, TypeError):
-            masks = np.squeeze(tifffile.imread(mask_path))
+            masks = tifffile.imread(mask_path, series=0)
+            if masks.ndim != 2:
+                masks = np.squeeze(masks)
         if masks.ndim != 2:
             raise ValueError(
                 f"Expected a two-dimensional {description.lower()}; "
@@ -3735,6 +3842,7 @@ class OrbitFOVViewer(QWidget):
     def _activate_image(self, index):
         if not (0 <= index < len(self.loaded_images)):
             return
+        self.clear_automated_preview()
         self.cancel_cell_probability_hover()
         state = self.loaded_images[index]
         self.current_image_index = index
@@ -4014,7 +4122,7 @@ class OrbitFOVViewer(QWidget):
         ):
             return None
         state = self.loaded_images[self.current_image_index]
-        predictions = state.get("model_predictions")
+        predictions = self.current_displayed_model_predictions()
         if predictions is None or "positive_probability" not in predictions:
             return None
 
@@ -4056,22 +4164,29 @@ class OrbitFOVViewer(QWidget):
         if row_index is None:
             return None
 
-        positive = np.asarray(predictions["positive"], dtype=bool)
-        positive_probability = np.asarray(
-            predictions["positive_probability"], dtype=float
-        )
+        prediction_index = row_index
+        preview_rows = predictions.get("row_indices")
+        if preview_rows is not None:
+            prediction_index = int(np.searchsorted(preview_rows, row_index))
+            if (
+                prediction_index == len(preview_rows)
+                or preview_rows[prediction_index] != row_index
+            ):
+                return None
+        positive = predictions["positive"]
+        probabilities = predictions["positive_probability"]
         if not (
-            0 <= row_index < positive.size
-            and row_index < positive_probability.size
-            and np.isfinite(positive_probability[row_index])
+            0 <= prediction_index < len(positive)
+            and prediction_index < len(probabilities)
+            and np.isfinite(probabilities[prediction_index])
         ):
             return None
         return {
             "image_index": self.current_image_index,
             "row_index": int(row_index),
             "cell_id": cell_id,
-            "positive": bool(positive[row_index]),
-            "positive_probability": float(positive_probability[row_index]),
+            "positive": bool(positive[prediction_index]),
+            "positive_probability": float(probabilities[prediction_index]),
         }
 
     def track_cell_probability_hover(
@@ -4115,6 +4230,11 @@ class OrbitFOVViewer(QWidget):
         phenotype_name = (
             self.phenotype_name.text().strip()
             or (
+                self.automated_preview["phenotype_name"]
+                if self.automated_preview is not None
+                else ""
+            )
+            or (
                 self.model_bundle.get("phenotype_name", "").strip()
                 if self.model_bundle is not None
                 else ""
@@ -4143,6 +4263,7 @@ class OrbitFOVViewer(QWidget):
         )
         if (
             not can_label
+            or self.is_loading
             or self.current_fov is None
             or self.segmentation_masks is None
         ):
@@ -4191,6 +4312,8 @@ class OrbitFOVViewer(QWidget):
         message.exec()
 
         selected = message.clickedButton()
+        if selected in (positive_button, negative_button, exclude_button):
+            self.clear_automated_preview()
         if selected is positive_button:
             label = "positive"
         elif selected is negative_button:
@@ -4551,10 +4674,12 @@ class OrbitFOVViewer(QWidget):
                 self, "Select features", "Select at least one feature."
             )
             return
+        self.clear_automated_preview()
         self.selected_feature_columns = selected
         self._update_feature_selection_summary()
 
     def _set_probability_threshold_percent(self, value):
+        self.clear_automated_preview()
         value = int(np.clip(value, 0, 100))
         for slider_name in (
             "model_probability_slider",
@@ -4703,27 +4828,29 @@ class OrbitFOVViewer(QWidget):
         except Exception as error:
             QMessageBox.warning(self, "Could not apply model", str(error))
 
+    def current_displayed_model_predictions(self):
+        if self.automated_preview is not None and self.active_tool == "automated":
+            preview_field = self.current_image_index, self.current_overview_fov_rect()
+            if preview_field == self.automated_preview["preview_field"]:
+                return self.automated_preview["predictions"]
+        if 0 <= self.current_image_index < len(self.loaded_images):
+            return self.loaded_images[self.current_image_index].get("model_predictions")
+        return None
+
     def current_model_markers(self):
+        rect = self.current_overview_fov_rect()
         if (
             not self.modelled_phenotypes_checkbox.isChecked()
-            or not (0 <= self.current_image_index < len(self.loaded_images))
             or self.current_fov is None
+            or rect is None
         ):
             return []
-        predictions = self.loaded_images[self.current_image_index].get(
-            "model_predictions"
-        )
+        predictions = self.current_displayed_model_predictions()
         if predictions is None:
             return []
-        x0, y0 = float(self.current_x0), float(self.current_y0)
-        height, width = self.current_fov.shape[:2]
+        x0, y0, _, _ = rect
         x, y = predictions["x"], predictions["y"]
-        visible = (
-            np.isfinite(x) & np.isfinite(y)
-            & (x >= x0) & (x < x0 + width)
-            & (y >= y0) & (y < y0 + height)
-        )
-        indices = np.flatnonzero(visible)
+        indices = fov_cell_rows(predictions, rect)
         return [
             {
                 "x": float(x[index] - x0),
@@ -4749,6 +4876,12 @@ class OrbitFOVViewer(QWidget):
         self.model_positive_count_label.setText(f"Model positive: {positive:,}")
         self.model_negative_count_label.setText(f"Model negative: {negative:,}")
         if hasattr(self, "automated_model_positive_count_label"):
+            prefix = "Model"
+            if self.automated_preview is not None:
+                calls = self.automated_preview["predictions"]["positive"]
+                positive = int(np.count_nonzero(calls))
+                negative = len(calls) - positive
+                prefix = "Preview"
             for positive_label, negative_label in (
                 (
                     self.automated_model_positive_count_label,
@@ -4759,8 +4892,8 @@ class OrbitFOVViewer(QWidget):
                     self.automated_edit_model_negative_count_label,
                 ),
             ):
-                positive_label.setText(f"Model positive: {positive:,}")
-                negative_label.setText(f"Model negative: {negative:,}")
+                positive_label.setText(f"{prefix} positive: {positive:,}")
+                negative_label.setText(f"{prefix} negative: {negative:,}")
 
     def update_model_controls(self):
         if not hasattr(self, "train_model_button"):
@@ -4801,7 +4934,32 @@ class OrbitFOVViewer(QWidget):
         self.export_model_action.setEnabled(self.model_bundle is not None)
         self.import_model_action.setEnabled(not self.is_loading)
 
+    def _phenotype_preview_button(self, reset_annotations):
+        button = QPushButton("Preview Phenotyping on Current FOV")
+        button.setToolTip(
+            "Train using all loaded images and show model calls in this field."
+        )
+        button.clicked.connect(lambda: self.toggle_automated_preview(reset_annotations))
+        return button
+
+    def toggle_automated_preview(self, reset_annotations):
+        if self.automated_preview is None:
+            self.start_automated_phenotyping(reset_annotations, preview=True)
+        else:
+            self.clear_automated_preview()
+
+    def clear_automated_preview(self):
+        if self.automated_preview is None:
+            return
+        self.automated_preview = None
+        self.status_label.clear()
+        self.cancel_cell_probability_hover()
+        self.update_model_prediction_counts()
+        self.update_automated_controls()
+        self.update_display()
+
     def _set_automated_threshold_defaults(self):
+        self.exact_intensity_percentiles.pop(self.channel_dropdown.currentText(), None)
         for slider, value in (
             (self.threshold_intensity_slider, AUTOMATED_INTENSITY_SLIDER_VALUE),
             (self.threshold_percent_slider, AUTOMATED_POSITIVE_PIXEL_PERCENT),
@@ -4836,7 +4994,7 @@ class OrbitFOVViewer(QWidget):
             self._update_threshold_value(invalidate=True)
         self.sync_automated_threshold_controls_from_master()
 
-    def _automated_manual_training(self):
+    def _automated_manual_training(self, update_annotations=True):
         manual_training = []
         for image_index, state in enumerate(self.loaded_images):
             for annotation in state["annotations"].values():
@@ -4845,19 +5003,22 @@ class OrbitFOVViewer(QWidget):
                 row_index = self._find_cell_row_index(state, annotation)
                 if row_index is None:
                     continue
-                annotation["row_index"] = int(row_index)
-                annotation["source"] = "manual"
+                if update_annotations:
+                    annotation["row_index"] = int(row_index)
+                    annotation["source"] = "manual"
                 manual_training.append({
                     "image_index": image_index,
                     "row_index": int(row_index),
+                    "cell_id": annotation["cell_id"],
                     "label": annotation["label"],
                 })
         return manual_training
 
-    def start_automated_phenotyping(self, reset_annotations):
+    def start_automated_phenotyping(self, reset_annotations, *, preview=False):
         if self.automated_worker is not None:
             return
-        if self.current_fov is None:
+        field_rect = self.current_overview_fov_rect()
+        if self.current_fov is None or field_rect is None:
             QMessageBox.warning(
                 self,
                 "Automated phenotyping",
@@ -4874,7 +5035,7 @@ class OrbitFOVViewer(QWidget):
                 "Every loaded image must have cell data and a segmentation mask.",
             )
             return
-        if reset_annotations and any(
+        if reset_annotations and not preview and any(
             state["annotations"] for state in self.loaded_images
         ):
             choice = QMessageBox.question(
@@ -4888,11 +5049,35 @@ class OrbitFOVViewer(QWidget):
             if choice != QMessageBox.Yes:
                 return
 
+        channel_name = self.channel_dropdown.currentText()
+        samples = self.automated_threshold_calibrations.get(
+            self._automated_threshold_key()
+        )
+        if samples is None:
+            self._update_threshold_value(invalidate=False)
+            self.automated_status_label.setText(
+                "Wait for intensity calibration across all loaded images."
+            )
+            return
+
+        review_training_labels = self.automated_review_checkbox.isChecked()
         if reset_annotations:
-            self._set_automated_threshold_defaults()
+            if not preview and not review_training_labels:
+                self._set_automated_threshold_defaults()
+            percentile = (
+                100 * AUTOMATED_INTENSITY_SLIDER_VALUE
+                / self.threshold_intensity_slider.maximum()
+            )
+            intensity_threshold = intensity_at_percentile(samples, percentile)
+            compartment = "all"
+            positive_pixel_percent = AUTOMATED_POSITIVE_PIXEL_PERCENT
+            buffer_slider_value = DEFAULT_INWARD_BUFFER_SLIDER_VALUE
         else:
             self.sync_automated_threshold_controls_from_master()
-        compartment = self.threshold_compartment()
+            intensity_threshold = self.threshold_intensity_value
+            compartment = self.threshold_compartment()
+            positive_pixel_percent = self.threshold_percent_slider.value()
+            buffer_slider_value = self.threshold_buffer_slider.value()
         if compartment is None:
             QMessageBox.warning(
                 self,
@@ -4901,17 +5086,6 @@ class OrbitFOVViewer(QWidget):
             )
             return
 
-        channel_name = self.channel_dropdown.currentText()
-        if (
-            self.threshold_intensity_value is None
-            or self.threshold_channel_name != channel_name
-        ):
-            self._update_threshold_value(invalidate=True)
-        if self._automated_threshold_key() not in self.automated_threshold_ranges:
-            self.automated_status_label.setText(
-                "Wait for intensity calibration across all loaded images."
-            )
-            return
         try:
             features = self._training_feature_columns()
             if not features:
@@ -4927,7 +5101,9 @@ class OrbitFOVViewer(QWidget):
                     )
                 self._cell_centroid_cache(state)
             manual_training = (
-                [] if reset_annotations else self._automated_manual_training()
+                [] if reset_annotations else self._automated_manual_training(
+                    update_annotations=not preview and not review_training_labels
+                )
             )
             excluded_rows = (
                 []
@@ -4948,22 +5124,24 @@ class OrbitFOVViewer(QWidget):
         # the images, segmentation, measurements, and settings are unchanged.
         random_seed = AUTOMATED_RANDOM_SEED
         self.automated_reset_annotations = bool(reset_annotations)
-        self.automated_status_label.setText(
-            "Thresholding all cells and training the random forest…"
-        )
-        self.automated_edit_status_label.setText(
-            "Thresholding all cells and training the random forest…"
-        )
-        self.set_loading(True, "Running automated phenotyping...")
+        preview_field = None
+        if preview:
+            preview_field = self.current_image_index, field_rect
+        else:
+            message = "Thresholding all cells and training the random forest…"
+            self.automated_status_label.setText(message)
+            self.automated_edit_status_label.setText(message)
+        self.set_loading(True, (
+            "Training on all loaded images for the current field preview…"
+            if preview else "Running automated phenotyping…"
+        ))
         worker = AutomatedPhenotypeWorker(
             image_states=list(self.loaded_images),
             channel_name=channel_name,
-            intensity_threshold=self.threshold_intensity_value,
-            positive_pixel_fraction=self.threshold_percent_slider.value() / 100,
+            intensity_threshold=intensity_threshold,
+            positive_pixel_fraction=positive_pixel_percent / 100,
             compartment=compartment,
-            inward_buffer_pixels=buffer_pixels_from_slider(
-                self.threshold_buffer_slider.value()
-            ),
+            inward_buffer_pixels=buffer_pixels_from_slider(buffer_slider_value),
             feature_columns=features,
             phenotype_name=self.phenotype_name.text().strip(),
             manual_training=manual_training,
@@ -4972,19 +5150,74 @@ class OrbitFOVViewer(QWidget):
             decision_threshold=(
                 self.automated_probability_slider.value() / 100.0
             ),
+            preview_field=preview_field,
+            review_training_labels=review_training_labels,
         )
+        worker.signals.review_requested.connect(self.on_automated_training_review_requested)
         worker.signals.finished.connect(self.on_automated_phenotyping_finished)
         worker.signals.error.connect(self.on_automated_phenotyping_error)
         self.automated_worker = worker
-        self.thread_pool.start(worker)
+        self.thread_pool.start(QRunnable.create(worker.run))
+
+    def on_automated_training_review_requested(self, request):
+        worker = self.automated_worker
+        if worker is None:
+            return
+        try:
+            samples = self.automated_threshold_calibrations[self._automated_threshold_key()]
+            low, high = float(samples[0]), intensity_at_percentile(samples, 99.9)
+            display_range = low, high if high > low else float(samples[-1])
+            dialog = TrainingLabelReviewDialog(
+                worker.image_states, worker.channel_name, request, display_range, parent=self
+            )
+            try:
+                accepted = dialog.exec() == QDialog.Accepted
+                labels = tuple(dialog.labels)
+            finally:
+                dialog.deleteLater()
+            if accepted:
+                self.thread_pool.start(QRunnable.create(partial(worker.run, labels)))
+                return
+        except Exception:
+            worker.cancel_review()
+            self.on_automated_phenotyping_error(traceback.format_exc())
+            return
+
+        worker.cancel_review()
+        self.automated_worker = None
+        message = "Training-label review cancelled."
+        if worker.preview_field is None:
+            self.automated_status_label.setText(message)
+            self.automated_edit_status_label.setText(message)
+        self.set_loading(False, message)
 
     def on_automated_phenotyping_finished(self, result):
         try:
+            if "preview_field" in result:
+                if result["preview_field"] == (
+                    self.current_image_index, self.current_overview_fov_rect()
+                ):
+                    self.automated_preview = result
+                    self.modelled_phenotypes_checkbox.setChecked(True)
+                    calls = result["predictions"]["positive"]
+                    message = (
+                        f"Current field preview · {len(calls):,} cells classified "
+                        f"using {result['training_samples']:,} training cells."
+                    )
+                    self.update_model_prediction_counts()
+                    self.update_display()
+                else:
+                    message = "Phenotyping preview expired because the field changed."
+                self.set_loading(False, message)
+                return
             if len(result["model_predictions"]) != len(self.loaded_images):
                 raise ValueError(
                     "Automated results did not match the loaded image count."
                 )
+            if self.automated_reset_annotations and self.automated_worker.review_training_labels:
+                self._set_automated_threshold_defaults()
             for image_index, state in enumerate(self.loaded_images):
+                removals = result["review_removals"][image_index]
                 if self.automated_reset_annotations:
                     state["annotations"] = {}
                     state["automated_exclusions"] = set()
@@ -4993,7 +5226,9 @@ class OrbitFOVViewer(QWidget):
                         cell_id: annotation
                         for cell_id, annotation in state["annotations"].items()
                         if annotation.get("source") != "automated"
+                        and cell_id not in removals
                     }
+                state.setdefault("automated_exclusions", set()).update(removals.values())
                 state["annotations"].update(
                     result["auto_annotations"][image_index]
                 )
@@ -5037,7 +5272,15 @@ class OrbitFOVViewer(QWidget):
             self.automated_worker = None
 
     def on_automated_phenotyping_error(self, error_message):
+        preview = (
+            self.automated_worker is not None
+            and self.automated_worker.preview_field is not None
+        )
         self.automated_worker = None
+        if preview:
+            self.set_loading(False, "Phenotyping preview failed.")
+            QMessageBox.warning(self, "Could not preview phenotyping", error_message)
+            return
         self.set_loading(False)
         self.automated_status_label.setText("Automated phenotyping failed.")
         self.automated_edit_status_label.setText(
@@ -5061,7 +5304,7 @@ class OrbitFOVViewer(QWidget):
         ready = all_have_segmentation and has_fov and not self.is_loading
         if ready and self.active_tool == "automated":
             self._update_threshold_value(invalidate=False)
-            ready = self._automated_threshold_key() in self.automated_threshold_ranges
+            ready = self._automated_threshold_key() in self.automated_threshold_calibrations
         has_predictions = any(
             state.get("model_predictions") is not None
             for state in self.loaded_images
@@ -5071,6 +5314,16 @@ class OrbitFOVViewer(QWidget):
             for state in self.loaded_images
         )
         self.auto_phenotype_button.setEnabled(ready)
+        preview_active = self.automated_preview is not None
+        preview_text = (
+            "Clear Phenotyping Preview" if preview_active
+            else "Preview Phenotyping on Current FOV"
+        )
+        self.automated_preview_button.setText(preview_text)
+        self.automated_edit_preview_button.setText(preview_text)
+        self.automated_preview_button.setEnabled(
+            not self.is_loading and (ready or preview_active)
+        )
         self.automated_edit_button.setEnabled(
             not self.is_loading
             and any(state["annotations"] for state in self.loaded_images)
@@ -5097,7 +5350,10 @@ class OrbitFOVViewer(QWidget):
             self.automated_edit_probability_slider,
         ):
             widget.setEnabled(editable)
+        self.automated_intensity_input.setEnabled(editable and ready)
         self.automated_probability_slider.setEnabled(not self.is_loading)
+        self.automated_review_checkbox.setEnabled(not self.is_loading)
+        self.automated_edit_review_checkbox.setEnabled(editable)
         self.automated_default_feature_selection_button.setEnabled(
             all_have_segmentation and not self.is_loading
         )
@@ -5111,14 +5367,20 @@ class OrbitFOVViewer(QWidget):
         self.rephenotype_button.setEnabled(
             editable and ready and compartment_selected
         )
+        self.automated_edit_preview_button.setEnabled(
+            editable and (preview_active or (ready and compartment_selected))
+        )
         for widget in (
             self.automated_modelled_checkbox,
             self.automated_edit_modelled_checkbox,
         ):
-            widget.setEnabled(has_predictions and not self.is_loading)
+            widget.setEnabled(
+                (has_predictions or preview_active) and not self.is_loading
+            )
         self.automated_export_button.setEnabled(
             self.model_bundle is not None
             and all_have_predictions
+            and not preview_active
             and not self.is_loading
         )
 
@@ -5305,6 +5567,7 @@ class OrbitFOVViewer(QWidget):
         self.threshold_phenotype_name.setEnabled(editable)
         self.threshold_mask_button.setEnabled(editable and has_fov)
         self.threshold_intensity_slider.setEnabled(editable and has_fov)
+        self.threshold_intensity_input.setEnabled(editable and has_fov)
         self.threshold_percent_slider.setEnabled(editable and has_fov)
         self.threshold_nucleus_checkbox.setEnabled(editable)
         self.threshold_cytoplasm_checkbox.setEnabled(editable)
@@ -5642,6 +5905,8 @@ class OrbitFOVViewer(QWidget):
             QMessageBox.warning(self, "Could not import model", str(error))
 
     def new_project(self):
+        if self.automated_worker is not None:
+            return
         if self.loaded_images:
             choice = QMessageBox.question(
                 self,
@@ -5685,10 +5950,14 @@ class OrbitFOVViewer(QWidget):
         )
         self.released_generated_segmentations = {}
         self.automated_edit_mode = False
-        self.automated_threshold_ranges.clear()
+        self.automated_threshold_calibrations.clear()
         self.automated_threshold_errors.clear()
+        self.exact_intensity_percentiles.clear()
+        self._threshold_sampled_fov = None
+        self._threshold_fov_samples = None
         self.threshold_intensity_value = None
         self.threshold_channel_name = None
+        self._sync_intensity_inputs()
         self.threshold_histogram_request_id += 1
         self.threshold_histogram_timer.stop()
         self.project_path = None
@@ -5729,6 +5998,8 @@ class OrbitFOVViewer(QWidget):
         self.threshold_intensity_histogram.set_message("Load an image")
         self.threshold_fraction_histogram.set_message("Load an image")
         self.channel_dropdown.clear()
+        self.color_dropdown.setCurrentText(DEFAULT_DISPLAY_COLOR)
+        self.nuclear_segmentation_checkbox.setChecked(True)
         self.overview_checkbox.blockSignals(True)
         self.overview_checkbox.setChecked(True)
         self.overview_checkbox.blockSignals(False)
@@ -5742,6 +6013,7 @@ class OrbitFOVViewer(QWidget):
             "Edit labels or thresholds."
         )
         self.automated_panel_stack.setCurrentIndex(0)
+        self.automated_review_checkbox.setChecked(False)
         for slider, value in (
             (self.automated_intensity_slider, AUTOMATED_INTENSITY_SLIDER_VALUE),
             (self.automated_percent_slider, AUTOMATED_POSITIVE_PIXEL_PERCENT),
@@ -5844,16 +6116,15 @@ class OrbitFOVViewer(QWidget):
                 "color": self.color_dropdown.currentText(),
                 "show_dapi": self.dapi_checkbox.isChecked(),
                 "show_segmentation": self.segmentation_checkbox.isChecked(),
+                "show_nuclear_segmentation": self.nuclear_segmentation_checkbox.isChecked(),
                 "show_overview": self.overview_checkbox.isChecked(),
                 "tool": self.active_tool,
+                "quality_control_training_labels": self.automated_review_checkbox.isChecked(),
                 "segmenting": {
                     "tool": "cellpose_sam",
                     "markers": self.selected_cellpose_markers(),
                     "nuclear_channel_name": (
                         self.selected_cellpose_nuclear_channel()
-                    ),
-                    "membrane_width_microns": (
-                        self.selected_cellpose_membrane_width_um()
                     ),
                     "model": CELLPOSE_SAM_MODEL,
                     "nuclear_positive_fovs": (
@@ -5866,6 +6137,7 @@ class OrbitFOVViewer(QWidget):
                 },
                 "threshold": {
                     "intensity_slider": self.threshold_intensity_slider.value(),
+                    "exact_intensity_percentiles": dict(self.exact_intensity_percentiles),
                     "positive_pixel_percent": (
                         self.threshold_percent_slider.value()
                     ),
@@ -5919,13 +6191,10 @@ class OrbitFOVViewer(QWidget):
     @staticmethod
     def _close_project_image_states(states):
         for state in reversed(states):
-            masks = state.get("segmentation_masks")
-            mmap = getattr(masks, "_mmap", None)
-            if mmap is not None:
-                try:
+            for key in ("segmentation_masks", "nuclear_masks"):
+                mmap = getattr(state.get(key), "_mmap", None)
+                if mmap is not None:
                     mmap.close()
-                except Exception:
-                    pass
             try:
                 state["img"].close()
             except Exception:
@@ -6059,6 +6328,8 @@ class OrbitFOVViewer(QWidget):
         return selected
 
     def open_project(self):
+        if self.automated_worker is not None:
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Open ORBIT project", "", "ORBIT project (*.orbit.json *.json)"
         )
@@ -6085,11 +6356,7 @@ class OrbitFOVViewer(QWidget):
                 image_entries = [{
                     "paths": data["paths"],
                     "annotations": phenotype.get("annotations", []),
-                    "viewer": {
-                        "current_x0": viewer.get("current_x0"),
-                        "current_y0": viewer.get("current_y0"),
-                        "channel_index": viewer.get("channel_index", 0),
-                    },
+                    "viewer": viewer,
                 }]
                 target_index = 0
             else:
@@ -6157,13 +6424,13 @@ class OrbitFOVViewer(QWidget):
                 image_viewer = entry.get("viewer", {})
                 state["current_x0"] = image_viewer.get("current_x0")
                 state["current_y0"] = image_viewer.get("current_y0")
-                state["channel_index"] = int(
-                    image_viewer.get("channel_index", 0)
-                )
+                saved_channel = image_viewer.get("channel_index")
+                if saved_channel is not None:
+                    state["channel_index"] = int(saved_channel)
                 loaded_states.append(state)
 
             self.loaded_images = loaded_states
-            self.automated_threshold_ranges.clear()
+            self.automated_threshold_calibrations.clear()
             self.automated_threshold_errors.clear()
             swapped_projects = True
             self.current_image_index = -1
@@ -6188,28 +6455,6 @@ class OrbitFOVViewer(QWidget):
                     )
                 )
             )
-            membrane_width_microns = float(
-                segmenting_settings.get(
-                    "membrane_width_microns",
-                    DEFAULT_MEMBRANE_COMPARTMENT_WIDTH_UM,
-                )
-            )
-            membrane_width_slider_value = int(round(
-                membrane_width_microns
-                * THRESHOLD_BUFFER_SLIDER_STEPS_PER_UM
-            ))
-            self.segmenting_membrane_width_slider.blockSignals(True)
-            self.segmenting_membrane_width_slider.setValue(
-                membrane_width_slider_value
-            )
-            self.segmenting_membrane_width_slider.blockSignals(False)
-            self.segmenting_membrane_width_label.setText(
-                cellpose_membrane_width_label(
-                    self.segmenting_membrane_width_slider.value()
-                )
-            )
-            self.refresh_cellpose_marker_list()
-            self.model_bundle = None
             self.threshold_intensity_value = None
             self.threshold_channel_name = None
             self.model_status_label.setText("No model trained or loaded.")
@@ -6228,6 +6473,13 @@ class OrbitFOVViewer(QWidget):
                 )
             )
             threshold_settings = viewer.get("threshold", {})
+            self.exact_intensity_percentiles = {
+                channel: value
+                for channel, value in threshold_settings.get(
+                    "exact_intensity_percentiles", {}
+                ).items()
+                if isinstance(value, (int, float)) and 0 <= value <= 100
+            }
             self.threshold_intensity_slider.blockSignals(True)
             self.threshold_intensity_slider.setValue(
                 int(threshold_settings.get("intensity_slider", 500))
@@ -6303,12 +6555,20 @@ class OrbitFOVViewer(QWidget):
             self.negative_annotations_checkbox.setChecked(
                 phenotype.get("show_negative", True)
             )
-            color = viewer.get("color", "Green")
-            if color in COLOR_MAPS:
-                self.color_dropdown.setCurrentText(color)
+            color = viewer.get("color")
+            if not isinstance(color, str) or color not in NAPARI_COLORMAPS:
+                # Older project files used "Gray" for the same colormap.
+                color = DEFAULT_DISPLAY_COLOR
+            self.color_dropdown.setCurrentText(color)
+            self.automated_review_checkbox.setChecked(
+                viewer.get("quality_control_training_labels", False)
+            )
             self.dapi_checkbox.setChecked(viewer.get("show_dapi", True))
             self.segmentation_checkbox.setChecked(
                 viewer.get("show_segmentation", True)
+            )
+            self.nuclear_segmentation_checkbox.setChecked(
+                viewer.get("show_nuclear_segmentation", True)
             )
             self.overview_checkbox.setChecked(
                 viewer.get("show_overview", True)
@@ -6407,20 +6667,14 @@ class OrbitFOVViewer(QWidget):
         threshold_edit = (
             self.active_tool == "automated" and self.automated_edit_mode
         )
-        if self.active_tool == "threshold" or threshold_edit:
-            if self.threshold_intensity_value is None:
-                self._update_threshold_value(invalidate=False)
-            elif (
-                self.threshold_channel_name
-                != self.channel_dropdown.currentText()
-            ):
-                self._update_threshold_value(invalidate=True)
-            if self.active_tool == "threshold":
-                self.request_threshold_histogram_refresh()
-            else:
-                self.automated_intensity_label.setText(
-                    self.threshold_intensity_label.text()
-                )
+        if self.active_tool == "threshold":
+            old_threshold = self.threshold_intensity_value
+            self._update_threshold_value(invalidate=False)
+            if old_threshold is not None and old_threshold != self.threshold_intensity_value:
+                self._invalidate_threshold_predictions()
+            self.request_threshold_histogram_refresh()
+        elif threshold_edit:
+            self._update_threshold_value(invalidate=False)
         self.update_automated_controls()
         self.update_display()
 
@@ -6431,7 +6685,12 @@ class OrbitFOVViewer(QWidget):
             self.image_label.setText("Failed to generate FOV.")
         self.status_label.setText(error_message)
 
-    def current_segmentation_boundary(self):
+    def _current_nuclear_masks(self):
+        if 0 <= self.current_image_index < len(self.loaded_images):
+            return self.loaded_images[self.current_image_index].get("nuclear_masks")
+        return None
+
+    def _current_segmentation_mask(self, *, nuclear=False):
         preview = self.cellpose_preview
         if (
             preview is not None
@@ -6439,23 +6698,21 @@ class OrbitFOVViewer(QWidget):
             and int(preview.get("x0", -1)) == int(self.current_x0)
             and int(preview.get("y0", -1)) == int(self.current_y0)
         ):
-            return find_boundaries(
-                np.asarray(preview["masks"]), connectivity=1, mode="inner"
-            )
-        if self.segmentation_masks is None or self.current_y0 is None:
+            return preview.get("nuclear_masks" if nuclear else "masks")
+        masks = self._current_nuclear_masks() if nuclear else self.segmentation_masks
+        if masks is None or self.current_y0 is None:
             return None
         y0, x0 = int(self.current_y0), int(self.current_x0)
         height, width = self.current_fov.shape[:2]
         y1, x1 = y0 + height, x0 + width
-        mask_height, mask_width = self.segmentation_masks.shape
+        mask_height, mask_width = masks.shape
         if y0 < 0 or x0 < 0 or y1 > mask_height or x1 > mask_width:
             raise ValueError(
                 "The segmentation mask does not cover the current image field "
                 f"({mask_width} x {mask_height} mask; requested x={x0}:{x1}, "
                 f"y={y0}:{y1})."
             )
-        mask_fov = self.segmentation_masks[y0:y1, x0:x1]
-        return find_boundaries(mask_fov, connectivity=1, mode="inner")
+        return masks[y0:y1, x0:x1]
 
     def update_display(self):
         if self.current_fov is None:
@@ -6463,7 +6720,14 @@ class OrbitFOVViewer(QWidget):
         try:
             boundary = None
             if self.segmentation_checkbox.isChecked():
-                boundary = self.current_segmentation_boundary()
+                cell_mask = self._current_segmentation_mask()
+                if cell_mask is not None:
+                    boundary = find_boundaries(cell_mask, connectivity=1, mode="inner")
+            nuclear_fill = None
+            if self.nuclear_segmentation_checkbox.isChecked():
+                nuclear_mask = self._current_segmentation_mask(nuclear=True)
+                if nuclear_mask is not None:
+                    nuclear_fill = (nuclear_mask > 0) & (nuclear_mask != LEGACY_NUCLEUS_LABEL)
             automated_threshold_edit = (
                 self.active_tool == "automated" and self.automated_edit_mode
             )
@@ -6489,6 +6753,7 @@ class OrbitFOVViewer(QWidget):
                 dapi_arr=self.current_dapi_fov,
                 show_dapi=self.dapi_checkbox.isChecked(),
                 segmentation_boundary=boundary,
+                nuclear_fill=nuclear_fill,
                 threshold_highlight=threshold_highlight,
                 annotation_markers=annotation_markers,
             )

@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
+import pandas as pd
+import tifffile
 
-from orbit.models.cellpose_segmentation import measure_segmented_cells
+from orbit.models.cellpose_segmentation import (
+    assign_nuclei_to_cells,
+    measure_segmented_cells,
+    merge_fov_segmentation,
+    read_nuclear_mask,
+    save_segmentation_outputs,
+)
+from orbit.threshold import LEGACY_NUCLEUS_LABEL, cell_statistics_by_threshold
 
 
 class _MeasurementImage:
@@ -20,6 +31,64 @@ class _MeasurementImage:
 
 
 class CellposeCompartmentMeasurementTests(unittest.TestCase):
+    def test_measured_and_threshold_compartments_use_the_segmented_pixels(self):
+        masks = np.zeros((5, 7), dtype=np.uint32)
+        masks[1:4, :4] = 1
+        masks[1:4, 4:] = 2
+        raw_nuclei = np.zeros_like(masks)
+        raw_nuclei[1:3, 2:5] = 7
+        nuclei = assign_nuclei_to_cells(masks, raw_nuclei)
+        self.assertEqual(np.count_nonzero(nuclei), 4)
+        self.assertEqual(set(np.unique(nuclei)), {0, 1})
+        fluorescence = np.where(nuclei > 0, 100.0, 5.0)
+        image = _MeasurementImage(["CD8"], [fluorescence])
+        cells = measure_segmented_cells(masks, image, nuclear_masks=nuclei)
+        self.assertEqual(cells["Nucleus Area px"].tolist(), [4, 0])
+        self.assertEqual(cells["Membrane Area px"].tolist(), [8, 9])
+        self.assertEqual(cells["CD8: Nucleus Mean"].iloc[0], 100)
+        self.assertEqual(cells["CD8: Membrane Mean"].tolist(), [5, 5])
+        for compartment, denominator, fractions in (
+            ("nucleus", [4, 0], [1, 0]),
+            ("cytoplasm_membrane", [8, 9], [0, 0]),
+        ):
+            stats = cell_statistics_by_threshold(
+                fluorescence, masks, cells, cells["Centroid X px"],
+                cells["Centroid Y px"], intensity_threshold=50,
+                compartment=compartment, chunk_rows=2, nuclear_masks=nuclei,
+            )
+            np.testing.assert_array_equal(stats["denominator_pixels"], denominator)
+            np.testing.assert_array_equal(stats["positive_fraction"], fractions)
+
+    def test_accepted_preview_persists_nuclei_and_preserves_legacy_cells(self):
+        existing = np.array([[1, 1, 0, 2, 2], [1, 1, 0, 2, 2]], dtype=np.uint32)
+        local = np.array([[5, 5], [5, 5]], dtype=np.uint32)
+        preview = {
+            "x0": 3, "y0": 0, "masks": local,
+            "nuclear_masks": np.array([[0, 5], [0, 0]], dtype=np.uint32),
+            "cell_data": pd.DataFrame({"Cell ID": [5]}),
+        }
+        cells = pd.DataFrame({"Cell ID": [1, 2]})
+        merged, measurements, nuclei = merge_fov_segmentation(
+            preview=preview, image_shape=existing.shape,
+            existing_masks=existing, existing_cell_data=cells,
+        )
+        self.assertTrue(np.all(nuclei[:, :2] == LEGACY_NUCLEUS_LABEL))
+        self.assertEqual(nuclei[0, 4], merged[0, 4])
+        self.assertEqual(np.count_nonzero(nuclei[:, 3:]), 1)
+        self.assertEqual(measurements["Cell ID"].tolist(), [1, int(merged[0, 4])])
+        with tempfile.TemporaryDirectory() as directory:
+            _cell_path, mask_path = save_segmentation_outputs(
+                Path(directory) / "test.tif", merged, measurements, ["CD8"],
+                "DAPI", nuclear_masks=nuclei,
+            )
+            np.testing.assert_array_equal(tifffile.imread(mask_path), merged)
+            reopened = read_nuclear_mask(mask_path, merged.shape)
+            try:
+                np.testing.assert_array_equal(reopened, nuclei)
+            finally:
+                if isinstance(reopened, np.memmap):
+                    reopened._mmap.close()
+
     def test_exports_cell_nucleus_and_membrane_intensities(self):
         masks = np.zeros((9, 9), dtype=np.uint32)
         masks[1:8, 1:8] = 1

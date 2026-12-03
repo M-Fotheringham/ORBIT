@@ -6,13 +6,15 @@ from collections import defaultdict
 
 import numpy as np
 import napari
+from napari.utils import Colormap
 from PySide6.QtCore import QEvent, QPoint, Qt, Signal
 from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QLabel, QStackedLayout, QWidget
 
 
+DEFAULT_DISPLAY_COLOR = "White"
 NAPARI_COLORMAPS = {
-    "Gray": "gray",
+    DEFAULT_DISPLAY_COLOR: "gray",
     "Red": "red",
     "Green": "green",
     "Blue": "blue",
@@ -22,7 +24,7 @@ NAPARI_COLORMAPS = {
 }
 
 OVERVIEW_COLOR_SCALES = {
-    "Gray": (1.0, 1.0, 1.0),
+    DEFAULT_DISPLAY_COLOR: (1.0, 1.0, 1.0),
     "Red": (1.0, 0.0, 0.0),
     "Green": (0.0, 1.0, 0.0),
     "Blue": (0.0, 0.0, 1.0),
@@ -38,6 +40,10 @@ OVERVIEW_COLOR_SCALES = {
 # nearest-neighbour so masks and one-pixel boundaries are not blurred.
 IMAGE_INTERPOLATION = "lanczos"
 MASK_INTERPOLATION = "nearest"
+NUCLEAR_FILL_COLORMAP = Colormap(
+    [(0.0, 0.0, 0.0, 0.0), (1.0, 0.60, 0.60, 1.0)],
+    name="Light red nuclear fill",
+)
 
 
 def _contrast_limits(data: np.ndarray) -> tuple[float, float]:
@@ -224,12 +230,13 @@ class NapariImageCanvas(QWidget):
     def set_scene(
         self,
         marker_arr: np.ndarray,
-        marker_color: str = "Green",
+        marker_color: str = DEFAULT_DISPLAY_COLOR,
         dapi_arr: np.ndarray | None = None,
         show_dapi: bool = True,
         segmentation_boundary: np.ndarray | None = None,
         threshold_highlight: np.ndarray | None = None,
         annotation_markers: list[dict] | None = None,
+        nuclear_fill: np.ndarray | None = None,
     ):
         marker = np.asarray(marker_arr)
         if marker.ndim != 2:
@@ -242,7 +249,9 @@ class NapariImageCanvas(QWidget):
         self._set_image_layer(
             "Marker",
             marker,
-            colormap=NAPARI_COLORMAPS.get(marker_color, "green"),
+            colormap=NAPARI_COLORMAPS.get(
+                marker_color, NAPARI_COLORMAPS[DEFAULT_DISPLAY_COLOR]
+            ),
             visible=True,
             blending="additive",
             contrast_limits=_contrast_limits(marker),
@@ -261,6 +270,18 @@ class NapariImageCanvas(QWidget):
             )
         else:
             self._remove_layer("DAPI")
+
+        self._set_binary_layer(
+            "Nuclear masks",
+            nuclear_fill,
+            colormap=NUCLEAR_FILL_COLORMAP,
+            opacity=0.72,
+            blending="translucent",
+        )
+        if nuclear_fill is not None:
+            layers = self.viewer.layers
+            base = layers["DAPI"] if "DAPI" in layers else layers["Marker"]
+            layers.move(layers.index(layers["Nuclear masks"]), layers.index(base) + 1)
 
         self._set_binary_layer(
             "Threshold highlight",
@@ -292,7 +313,7 @@ class NapariImageCanvas(QWidget):
         marker = _normalize_to_uint8(marker_arr)
         red, green, blue = OVERVIEW_COLOR_SCALES.get(
             marker_color,
-            OVERVIEW_COLOR_SCALES["Green"],
+            OVERVIEW_COLOR_SCALES[DEFAULT_DISPLAY_COLOR],
         )
         rgb = np.zeros((*marker.shape, 3), dtype=np.uint8)
         rgb[..., 0] = marker * red
@@ -360,7 +381,7 @@ class NapariImageCanvas(QWidget):
             # Compatibility with older Napari releases.
             layer.interpolation = interpolation
 
-    def _set_binary_layer(self, name, data, *, colormap, opacity):
+    def _set_binary_layer(self, name, data, *, colormap, opacity, blending="additive"):
         if data is None:
             self._remove_layer(name)
             return
@@ -369,7 +390,7 @@ class NapariImageCanvas(QWidget):
             np.asarray(data, dtype=np.uint8),
             colormap=colormap,
             visible=True,
-            blending="additive",
+            blending=blending,
             contrast_limits=(0.0, 1.0),
             interpolation=MASK_INTERPOLATION,
         )

@@ -165,6 +165,9 @@ def _close_memmap(array) -> None:
         mmap.close()
 
 
+NUCLEAR_MASK_METADATA = {"axes": "YX", "ORBIT nuclear mask": True}
+
+
 class AstroPathMaskStitcher:
     """Stream primary-region-owned FOV labels into a disk-backed slide mask."""
 
@@ -177,6 +180,7 @@ class AstroPathMaskStitcher:
         model_name: str,
         marker_names: list[str],
         nuclear_channel_name: str | None,
+        with_nuclei: bool = False,
     ):
         self.image_shape = tuple(map(int, image_shape))
         self.cell_path = Path(cell_path)
@@ -201,6 +205,18 @@ class AstroPathMaskStitcher:
             },
         )
         self.mask[:] = 0
+        self.nuclear_mask = None
+        if with_nuclei:
+            _close_memmap(self.mask)
+            self.nuclear_mask = tifffile.memmap(
+                self.temporary_mask_path,
+                shape=self.image_shape,
+                dtype=np.uint32,
+                append=True,
+                metadata=NUCLEAR_MASK_METADATA,
+            )
+            self.nuclear_mask[:] = 0
+            self.mask = tifffile.memmap(self.temporary_mask_path, series=0)
         self.next_cell_id = 1
         self.cell_count = 0
         self._wrote_header = False
@@ -212,6 +228,8 @@ class AstroPathMaskStitcher:
         local_masks: np.ndarray,
         cells: pd.DataFrame,
         pixel_size_um: float,
+        *,
+        nuclear_masks: np.ndarray | None = None,
     ) -> int:
         """Retain centroid-owned cells and write their labels into the slide."""
         local_masks = np.asarray(local_masks, dtype=np.uint32)
@@ -220,6 +238,10 @@ class AstroPathMaskStitcher:
                 f"FOV mask shape {local_masks.shape} does not match "
                 f"{(fov.height, fov.width)}."
             )
+        if self.nuclear_mask is not None and (
+            nuclear_masks is None or nuclear_masks.shape != local_masks.shape
+        ):
+            raise ValueError("The nuclear mask must match the cell mask for the FOV.")
         if cells.empty:
             return 0
 
@@ -249,6 +271,10 @@ class AstroPathMaskStitcher:
         target = self.mask[fov.y0:fov.y1, fov.x0:fov.x1]
         insert = (relabelled > 0) & (target == 0)
         target[insert] = relabelled[insert]
+        if self.nuclear_mask is not None:
+            nuclear_target = self.nuclear_mask[fov.y0:fov.y1, fov.x0:fov.x1]
+            nuclear_pixels = insert & (nuclear_masks != 0)
+            nuclear_target[nuclear_pixels] = relabelled[nuclear_pixels]
 
         retained["Cell ID"] = new_ids.astype(np.int64)
         inserted_ids = np.unique(relabelled[insert])
@@ -299,6 +325,8 @@ class AstroPathMaskStitcher:
                 "Cellpose-SAM did not identify any cells in the selected FOVs."
             )
         _close_memmap(self.mask)
+        if self.nuclear_mask is not None:
+            _close_memmap(self.nuclear_mask)
         self._closed = True
         os.replace(self.temporary_cell_path, self.cell_path)
         os.replace(self.temporary_mask_path, self.mask_path)
@@ -306,10 +334,9 @@ class AstroPathMaskStitcher:
 
     def abort(self) -> None:
         if not self._closed:
-            try:
-                _close_memmap(self.mask)
-            except Exception:
-                pass
+            for mask in (self.mask, self.nuclear_mask):
+                if mask is not None:
+                    _close_memmap(mask)
             self._closed = True
         self.temporary_cell_path.unlink(missing_ok=True)
         self.temporary_mask_path.unlink(missing_ok=True)

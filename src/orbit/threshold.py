@@ -13,15 +13,17 @@ from orbit.models.automated import (
 
 
 DEFAULT_INWARD_BUFFER_PIXELS = 4
+# In combined masks, mark legacy cell pixels with unknown nuclear coverage.
+LEGACY_NUCLEUS_LABEL = np.iinfo(np.uint32).max
 AUTOMATED_THRESHOLD_MAX_SAMPLES = 1_000_000
 
 
-def pooled_image_intensity_range(
+def pooled_image_intensity_samples(
     images,
     channel_name: str,
     max_samples: int = AUTOMATED_THRESHOLD_MAX_SAMPLES,
-) -> tuple[float, float]:
-    """Estimate pooled 1st/99th pixel percentiles across all source images.
+) -> np.ndarray:
+    """Return sorted fluorescence samples from all source images.
 
     Small projects use every pixel. Large projects use a deterministic grid
     over each full-resolution image, allocating the sample budget in proportion
@@ -65,8 +67,25 @@ def pooled_image_intensity_range(
         raise ValueError(
             "The selected channel contains no finite pixel values across the loaded images."
         )
-    low, high = np.percentile(np.concatenate(samples), (1, 99))
-    return float(low), float(high)
+    return np.sort(np.concatenate(samples))
+
+
+def pooled_image_intensity_range(
+    images, channel_name: str, max_samples: int = AUTOMATED_THRESHOLD_MAX_SAMPLES,
+) -> tuple[float, float]:
+    samples = pooled_image_intensity_samples(images, channel_name, max_samples)
+    return intensity_at_percentile(samples, 1), intensity_at_percentile(samples, 99)
+
+
+def intensity_at_percentile(sorted_samples: np.ndarray, percentile: float) -> float:
+    """Linearly interpolate the requested percentile of sorted finite pixels."""
+    if not 0 <= percentile <= 100:
+        raise ValueError("The intensity percentile must be between 0 and 100.")
+    position = (len(sorted_samples) - 1) * (percentile / 100)
+    low = int(position)
+    high = min(low + 1, len(sorted_samples) - 1)
+    fraction = position - low
+    return (1 - fraction) * float(sorted_samples[low]) + fraction * float(sorted_samples[high])
 
 
 def intensity_threshold_from_range(
@@ -87,17 +106,21 @@ def intensity_threshold_from_slider(
     slider_value: int,
     slider_maximum: int = 1000,
 ) -> float:
-    """Map a slider position onto the display's 1st-to-99th percentile range."""
+    """Map a slider position to the corresponding pixel percentile."""
     if slider_maximum <= 0:
         raise ValueError("The threshold slider maximum must be positive.")
+    percentile = np.clip(100 * slider_value / slider_maximum, 0, 100)
+    return intensity_at_percentile(display_intensity_samples(image), percentile)
 
+
+def display_intensity_samples(image: np.ndarray) -> np.ndarray:
+    """Return the displayed field's sorted finite pixel intensities."""
     values = np.asarray(image)
     finite_values = values[np.isfinite(values)]
     if finite_values.size == 0:
         raise ValueError("The displayed channel contains no finite pixel values.")
 
-    low, high = np.percentile(finite_values, (1, 99))
-    return intensity_threshold_from_range((low, high), slider_value, slider_maximum)
+    return np.sort(finite_values)
 
 
 def _grow_counts(counts: np.ndarray, required_size: int) -> np.ndarray:
@@ -135,6 +158,7 @@ def compartment_mask_for_rows(
     y1: int,
     compartment: str,
     inward_buffer_pixels: int,
+    nuclear_masks: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return the selected compartment for a row block of a labelled mask."""
     masks = np.asarray(masks)
@@ -144,6 +168,21 @@ def compartment_mask_for_rows(
         raise ValueError(f"Unsupported threshold compartment: {compartment}")
     if inward_buffer_pixels < 0:
         raise ValueError("The inward-buffer distance cannot be negative.")
+
+    if nuclear_masks is not None:
+        cells = masks[y0:y1]
+        nuclei = np.asarray(nuclear_masks[y0:y1])
+        segmented = (cells > 0) & (cells == nuclei)
+        selected = (
+            segmented if compartment == "nucleus" else (cells > 0) & ~segmented
+        )
+        legacy = nuclei == LEGACY_NUCLEUS_LABEL
+        if np.any(legacy):
+            old_selection = compartment_mask_for_rows(
+                masks, y0, y1, compartment, inward_buffer_pixels
+            )
+            selected[legacy] = old_selection[legacy]
+        return selected
 
     # Include a halo larger than the requested distance so the artificial
     # horizontal chunk edges cannot influence the rows returned to the caller.
@@ -180,6 +219,8 @@ def _pixel_statistics_by_mask_label(
     compartment: str = "all",
     inward_buffer_pixels: int = DEFAULT_INWARD_BUFFER_PIXELS,
     chunk_rows: int = 512,
+    *,
+    nuclear_masks: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Aggregate threshold and intensity statistics by mask label."""
     # Keep chunked OME-Zarr channels lazy. Individual row blocks are
@@ -197,6 +238,8 @@ def _pixel_statistics_by_mask_label(
         raise ValueError(f"Unsupported threshold compartment: {compartment}")
     if inward_buffer_pixels < 0:
         raise ValueError("The inward-buffer distance cannot be negative.")
+    if nuclear_masks is not None and nuclear_masks.shape != masks.shape:
+        raise ValueError("The nuclear mask must match the cell mask.")
     if chunk_rows <= 0:
         raise ValueError("chunk_rows must be positive.")
 
@@ -244,6 +287,7 @@ def _pixel_statistics_by_mask_label(
                 y1,
                 compartment,
                 inward_buffer_pixels,
+                nuclear_masks,
             )
         if not np.any(denominator_valid):
             continue
@@ -301,6 +345,8 @@ def pixel_counts_by_mask_label(
     compartment: str = "all",
     inward_buffer_pixels: int = DEFAULT_INWARD_BUFFER_PIXELS,
     chunk_rows: int = 512,
+    *,
+    nuclear_masks: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Count whole-cell, denominator, and positive pixels by mask label."""
     statistics = _pixel_statistics_by_mask_label(
@@ -310,6 +356,7 @@ def pixel_counts_by_mask_label(
         compartment=compartment,
         inward_buffer_pixels=inward_buffer_pixels,
         chunk_rows=chunk_rows,
+        nuclear_masks=nuclear_masks,
     )
     return statistics[:3]
 
@@ -462,6 +509,8 @@ def cell_statistics_by_threshold(
     compartment: str = "all",
     inward_buffer_pixels: int = DEFAULT_INWARD_BUFFER_PIXELS,
     chunk_rows: int = 512,
+    *,
+    nuclear_masks: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Return all-image per-cell intensity and positive-pixel statistics."""
     (
@@ -477,6 +526,7 @@ def cell_statistics_by_threshold(
         compartment=compartment,
         inward_buffer_pixels=inward_buffer_pixels,
         chunk_rows=chunk_rows,
+        nuclear_masks=nuclear_masks,
     )
     mask_labels = map_cell_rows_to_mask_labels(
         cell_data,
@@ -516,6 +566,8 @@ def phenotype_cells_by_threshold(
     compartment: str = "all",
     inward_buffer_pixels: int = DEFAULT_INWARD_BUFFER_PIXELS,
     chunk_rows: int = 512,
+    *,
+    nuclear_masks: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Assign cells using the fraction of their pixels above an intensity cutoff."""
     if not 0.0 <= positive_pixel_fraction <= 1.0:
@@ -534,6 +586,7 @@ def phenotype_cells_by_threshold(
         compartment=compartment,
         inward_buffer_pixels=inward_buffer_pixels,
         chunk_rows=chunk_rows,
+        nuclear_masks=nuclear_masks,
     )
     mask_labels = map_cell_rows_to_mask_labels(
         cell_data,
