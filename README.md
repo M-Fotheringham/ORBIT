@@ -112,7 +112,7 @@ ORBIT was designed to read [CellPose](https://github.com/mouseland/cellpose) seg
 2. Add more images if required; use the bottom carousel to select the active image.
 3. For each image, either click **Load Segmentation** to import a cell table and mask, or run **Segmenting > CellPoseSAM** once the project images are loaded.
 4. Click **Generate FOV** and choose the fluorescence marker and pseudocolour to display.
-5. Choose **Phenotyping > Automated**, **Random Forest**, or **Threshold Slider**.
+5. Choose **Phenotyping > Automated**, **Random Forest**, **Threshold Slider**, or **Mixture Model**.
 6. Review calls, correct labels where appropriate, and apply the result to all loaded images.
 7. Save the project and export the model and/or cell phenotype table.
 
@@ -189,11 +189,21 @@ Select Phenotyping > Threshold Slider to set a fluorescence-intensity threshold 
 
 Select Phenotyping > Automated and click 'Auto Phenotype' to reproducibly generate training labels, train a random forest, and apply it to all loaded images. Feature selection and the positive-probability threshold can be adjusted before training. Click 'Edit' to review labels and threshold settings, then 'Re-Phenotype' to apply changes. 'Preview Phenotyping on Current FOV' uses the same training and refinement across all loaded images and displays the final predictions only for cells centered in the current field.
 
-Enable 'Quality control training labels' to review the initial training set and each refinement batch before fitting. Use Previous and Next to cycle through cells, then approve, relabel, or remove each example. 'Proceed' uses the displayed labels as-is, including examples you left unchanged. Reviewed runs can continue if fewer refinement candidates are available.
+Enable 'Quality control training labels' to review the initial training set and each refinement batch before fitting. Use Previous and Next to cycle through cells, then approve, relabel, or remove each example. Approve and Remove advance to the next cell. DAPI starts on, and the positive pixel mask starts off. Hover over the preview to see the marker pixel's percentile across all loaded images. 'Proceed' uses the displayed labels as-is, including examples you left unchanged. Reviewed runs can continue if fewer refinement candidates are available.
 
 Enter an intensity percentile from 0 to 100 beside either intensity slider. Threshold Slider calculates it from the current FOV. Automated Edit calculates it for the selected marker across **all loaded images**, using a background calibration that is reused when the images and marker stay the same. Automated phenotyping defaults to the 66th percentile.
 
 Small projects use every source pixel for calibration. Large projects estimate the pooled percentiles from a deterministic grid across each full-resolution image, with approximately one million pixels allocated in proportion to image area and at least one sample per image. Calibration ignores non-finite values. The separate **Threshold Slider** tool uses all finite pixels in the displayed field.
+
+### 3.f Mixture Model phenotyping
+
+Select **Phenotyping > Mixture Model**, choose a marker in the image toolbar, and select Whole cell, Membrane, or Nucleus. Click **Fit Distribution** to pool the segmented cells across the loaded images. The plot overlays lower- and higher-fluorescence Gaussian components on the histogram of log-scaled per-cell means. Membrane measures the cell outside its segmented nucleus. Older masks without a nuclear segmentation use ORBIT’s legacy inward buffer.
+
+Move **Minimum label probability** to update the red negative and cyan positive eligibility ranges and preview the proposed labels in the displayed field. At the default 95%, each label requires at least 95% probability in its respective component. ORBIT leaves cells between the cutoffs or without usable measurements unlabeled and withholds training labels when the fit does not support two sufficiently separated groups.
+
+Set **Training cells per class** to choose how many examples ORBIT randomly samples from each eligible pool across all loaded images. The default is 35 per class. Sampling uses a fixed seed and takes the whole pool if it contains fewer cells than requested. The displayed field previews the sampled labels.
+
+Click **Use as Random Forest Training Labels** to replace generated labels, retain manual labels, and open the Random Forest panel. Then use **Train Model** and **Apply to Loaded Images** as usual.
 
 ## 4. Saving and Exporting
 

@@ -10,7 +10,7 @@ dependencies = [
     "numpy",
     "pandas",
     "ydf==0.8.0",  # Latest YDF release with a Windows wheel.
-    "scikit-learn",  # Compatibility with existing pre-YDF model exports.
+    "scikit-learn",  # Marker mixtures and compatibility with pre-YDF model exports.
     "joblib",
     "tifffile",
     "scikit-image",

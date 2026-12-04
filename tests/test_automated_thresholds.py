@@ -14,7 +14,9 @@ from orbit.gui.fov_viewer import (
 )
 from orbit.threshold import (
     intensity_threshold_from_range,
+    intensity_at_percentile,
     intensity_threshold_from_slider,
+    percentile_at_intensity,
     pooled_image_intensity_range,
 )
 
@@ -103,6 +105,17 @@ class AutomatedThresholdTests(unittest.TestCase):
             intensity_threshold_from_range(tuple(expected), 660),
             expected[0] + 0.66 * (expected[1] - expected[0]),
         )
+
+    def test_intensity_percentile_matches_calibration_and_handles_ties(self):
+        samples = np.array([0, 10, 20, 40], dtype=np.uint16)
+        for percentile in (0.0, 12.5, 66.67, 100.0):
+            with self.subTest(percentile=percentile):
+                intensity = intensity_at_percentile(samples, percentile)
+                self.assertAlmostEqual(percentile_at_intensity(samples, intensity), percentile)
+        self.assertEqual(percentile_at_intensity(samples, -1), 0)
+        self.assertEqual(percentile_at_intensity(samples, 41), 100)
+        self.assertEqual(percentile_at_intensity(np.array([0, 0, 0, 10, 20]), 0), 25)
+        self.assertEqual(percentile_at_intensity(np.array([5]), 5), 50)
 
     def test_image_order_does_not_change_calibration(self):
         np.testing.assert_array_equal(

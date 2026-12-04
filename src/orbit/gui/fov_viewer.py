@@ -30,6 +30,7 @@ from orbit.coordinates import (
     coordinates_are_microns,
 )
 from orbit.gui.alien_assistant import AlienAssistantWidget
+from orbit.gui.mixture_phenotyping import MixtureFitWorker, MixturePhenotypingPanel
 from orbit.gui.napari_canvas import (
     DEFAULT_DISPLAY_COLOR, NAPARI_COLORMAPS, NapariImageCanvas,
 )
@@ -59,6 +60,7 @@ from orbit.models.automated import (
     select_automated_refinement_indices,
     select_automated_training_indices,
 )
+from orbit.models.mixture import sample_mixture_labels
 from orbit.models.phenotyping_features import is_pixel_unit_measurement
 from orbit.models.cellpose_segmentation import (
     CELLPOSE_SAM_MODEL,
@@ -131,6 +133,10 @@ TOOL_GUIDANCE = {
     "threshold": (
         "Choose a fluorescence channel, adjust the intensity and positive-pixel "
         "thresholds, then apply them to all cells; thresholded pixels appear yellow."
+    ),
+    "mixture": (
+        "Choose a fluorescence channel and compartment, then fit the distribution. "
+        "Use the probability slider to select confident Random Forest training labels."
     ),
     "automated": (
         "Choose a fluorescence channel, name the phenotype, and click Auto "
@@ -1132,6 +1138,10 @@ class OrbitFOVViewer(QWidget):
         self.current_image_index = -1
         self.model_bundle = None
         self.active_tool = "automated"
+        self.mixture_worker = None
+        self.mixture_key = None
+        self.mixture_result = None
+        self.mixture_error = ""
         self.cellpose_worker = None
         self.cellpose_preview_worker = None
         self.cellpose_preview = None
@@ -1986,6 +1996,14 @@ class OrbitFOVViewer(QWidget):
         segmenting_page_layout.setContentsMargins(0, 0, 0, 0)
         segmenting_page_layout.addWidget(segmenting_panel)
 
+        self.mixture_panel = MixturePhenotypingPanel()
+        self.mixture_panel.fit_button.clicked.connect(self.start_mixture_fit)
+        self.mixture_panel.compartment.currentIndexChanged.connect(self.mixture_inputs_changed)
+        self.mixture_panel.confidence.valueChanged.connect(self.mixture_inputs_changed)
+        self.mixture_panel.sample_size_input.valueChanged.connect(self.mixture_inputs_changed)
+        self.mixture_panel.preview.toggled.connect(self.update_display)
+        self.mixture_panel.apply_button.clicked.connect(self.apply_mixture_training_labels)
+
         self.right_panel_stack = QStackedWidget()
         panel_width = max(440, edit_panel_width)
         self.right_panel_stack.setMinimumWidth(panel_width)
@@ -1994,6 +2012,7 @@ class OrbitFOVViewer(QWidget):
         self.right_panel_stack.addWidget(random_forest_page)
         self.right_panel_stack.addWidget(threshold_page)
         self.right_panel_stack.addWidget(automated_page)
+        self.right_panel_stack.addWidget(self.mixture_panel)
 
         toolbar = QHBoxLayout()
         for widget in (
@@ -2062,6 +2081,11 @@ class OrbitFOVViewer(QWidget):
         self.threshold_tool_action.triggered.connect(
             lambda: self.set_tool_mode("threshold")
         )
+        self.mixture_tool_action = QAction("Mixture Model", self)
+        self.mixture_tool_action.setCheckable(True)
+        self.mixture_tool_action.triggered.connect(
+            lambda: self.set_tool_mode("mixture")
+        )
         self.automated_tool_action = QAction("Automated", self)
         self.automated_tool_action.setCheckable(True)
         self.automated_tool_action.setChecked(True)
@@ -2074,6 +2098,8 @@ class OrbitFOVViewer(QWidget):
         phenotyping_menu.addAction(self.random_forest_tool_action)
         phenotyping_menu.addAction(self.threshold_tool_action)
         phenotyping_menu.addAction(self.automated_tool_action)
+        self.tool_action_group.addAction(self.mixture_tool_action)
+        phenotyping_menu.addAction(self.mixture_tool_action)
         layout.setMenuBar(self.menu_bar)
 
         viewer_layout = QHBoxLayout()
@@ -3183,7 +3209,7 @@ class OrbitFOVViewer(QWidget):
 
     def set_tool_mode(self, tool):
         if tool not in {
-            "cellpose_sam", "random_forest", "threshold", "automated"
+            "cellpose_sam", "random_forest", "threshold", "automated", "mixture"
         }:
             tool = "random_forest"
         if tool != self.active_tool and "automated" in {tool, self.active_tool}:
@@ -3198,12 +3224,14 @@ class OrbitFOVViewer(QWidget):
             "random_forest": 1,
             "threshold": 2,
             "automated": 3,
+            "mixture": 4,
         }[tool]
         self.right_panel_stack.setCurrentIndex(page_index)
         self.cellpose_sam_tool_action.setChecked(segmenting_mode)
         self.random_forest_tool_action.setChecked(tool == "random_forest")
         self.threshold_tool_action.setChecked(threshold_mode)
         self.automated_tool_action.setChecked(automated_mode)
+        self.mixture_tool_action.setChecked(tool == "mixture")
         self.clear_automated_preview()
         if automated_mode:
             self.automated_edit_mode = False
@@ -3225,6 +3253,7 @@ class OrbitFOVViewer(QWidget):
         self.update_threshold_controls()
         self.update_automated_controls()
         self.update_segmentation_controls()
+        self.update_mixture_panel()
         self.update_display()
         if not self.is_loading:
             self.assistant_widget.set_message(TOOL_GUIDANCE[tool])
@@ -3556,6 +3585,7 @@ class OrbitFOVViewer(QWidget):
                 self.threshold_histogram_timer.stop()
                 self.threshold_intensity_histogram.set_message("Loading channel…")
                 self.threshold_fraction_histogram.set_message("Loading channel…")
+        self.update_mixture_panel()
         self.request_overview_refresh()
         self.reload_current_fov()
 
@@ -3610,6 +3640,7 @@ class OrbitFOVViewer(QWidget):
         self.update_threshold_controls()
         self.update_automated_controls()
         self.update_segmentation_controls()
+        self.update_mixture_panel()
 
     def open_qptiff(self):
         source_dialog = QMessageBox(self)
@@ -3871,6 +3902,7 @@ class OrbitFOVViewer(QWidget):
         )
         self.channel_dropdown.setCurrentIndex(channel_index)
         self.channel_dropdown.blockSignals(False)
+        self.update_mixture_panel()
         self.image_carousel.blockSignals(True)
         self.image_carousel.setCurrentIndex(index)
         self.image_carousel.blockSignals(False)
@@ -4114,7 +4146,8 @@ class OrbitFOVViewer(QWidget):
 
     def _model_prediction_at_fraction(self, x_fraction, y_fraction):
         if (
-            self.current_fov is None
+            self.active_tool == "mixture"
+            or self.current_fov is None
             or self.segmentation_masks is None
             or self.current_x0 is None
             or self.current_y0 is None
@@ -4728,23 +4761,26 @@ class OrbitFOVViewer(QWidget):
                     "the loaded cell-data files."
                 )
 
-            rows, targets = [], []
+            tables, targets = [], []
             skipped = 0
             for state in self.loaded_images:
+                rows = []
                 for annotation in state["annotations"].values():
                     row_index = self._find_cell_row_index(state, annotation)
                     if row_index is None:
                         skipped += 1
                         continue
                     annotation["row_index"] = row_index
-                    rows.append(state["cell_data"].iloc[row_index][features])
+                    rows.append(row_index)
                     targets.append(1 if annotation["label"] == "positive" else 0)
+                if rows:
+                    tables.append(state["cell_data"][features].iloc[rows])
 
             if set(targets) != {0, 1}:
                 raise ValueError(
                     "Label at least one Positive and one Negative cell before training."
                 )
-            training_data = pd.DataFrame(rows, columns=features)
+            training_data = pd.concat(tables, ignore_index=True)
             pipeline, features = fit_random_forest(
                 training_data=training_data,
                 targets=targets,
@@ -4934,6 +4970,246 @@ class OrbitFOVViewer(QWidget):
         self.export_model_action.setEnabled(self.model_bundle is not None)
         self.import_model_action.setEnabled(not self.is_loading)
 
+    def _mixture_context_key(self):
+        return (
+            self.channel_dropdown.currentText(),
+            self.mixture_panel.compartment.currentData(),
+            tuple(
+                (id(state["img"]), id(state["cell_data"]),
+                 id(state["segmentation_masks"]), id(state.get("nuclear_masks")))
+                for state in self.loaded_images
+            ),
+        )
+
+    def mixture_inputs_changed(self):
+        self.update_mixture_panel()
+        if self.active_tool == "mixture":
+            self.update_display()
+
+    def _exclude_from_mixture_pools(self, negative, positive):
+        """Keep manual labels and previously excluded cells out of the random draw."""
+        manual_labels = set()
+        for state, image in zip(self.loaded_images, self.mixture_result["images"], strict=True):
+            manual = [
+                annotation for annotation in state["annotations"].values()
+                if annotation.get("source") not in {"automated", "mixture"}
+            ]
+            manual_labels.update(annotation["label"] for annotation in manual)
+            manual_ids = [
+                int(annotation["cell_id"]) for annotation in manual
+                if str(annotation["cell_id"]).isdecimal()
+            ]
+            excluded_rows = state.get("automated_exclusions", set())
+            if manual_ids or excluded_rows:
+                blocked = np.isin(image["cell_ids"], manual_ids)
+                for row in excluded_rows:
+                    if 0 <= row < len(blocked):
+                        blocked[row] = True
+                rows = image["slice"].start + np.flatnonzero(blocked)
+                negative[rows] = False
+                positive[rows] = False
+        return manual_labels
+
+    def update_mixture_panel(self):
+        if not hasattr(self, "mixture_panel"):
+            return
+        panel = self.mixture_panel
+        key = self._mixture_context_key()
+        if self.mixture_key is not None and self.mixture_key != key:
+            self.mixture_key = None
+            self.mixture_result = None
+            self.mixture_error = ""
+            panel.distribution.set_fit(None)
+        if self.active_tool != "mixture":
+            return
+
+        channel_name = key[0]
+        panel.marker.setText(f"Marker channel: {channel_name or 'Select a channel above'}")
+        panel.compartment.setEnabled(not self.is_loading)
+        panel.confidence.setEnabled(not self.is_loading)
+        panel.confidence_label.setText(f"Minimum label probability: {panel.confidence.value()}%")
+        confidence = panel.confidence.value() / 100
+        panel.distribution.set_confidence(confidence)
+
+        ready = False
+        message = "Choose a marker and compartment, then fit the distribution."
+        if not self.loaded_images or any(
+            state["cell_data"] is None or state["segmentation_masks"] is None
+            for state in self.loaded_images
+        ):
+            message = "Load cell data and segmentation for every image to fit the distribution."
+        elif channel_name not in self._shared_channel_names():
+            message = "Choose a marker channel shared by all loaded images."
+        else:
+            ready = True
+        panel.fit_button.setEnabled(ready and not self.is_loading)
+
+        can_apply = False
+        largest_pool = 0
+        counts = ""
+        result = self.mixture_result
+        if result is not None:
+            fit = result["fit"]
+            negative, positive = fit.label_masks(confidence)
+            ambiguous = fit.values.size - int(np.count_nonzero(negative | positive))
+            unavailable = len(positive) - fit.values.size
+            both_components = bool(negative.any() and positive.any())
+            manual_labels = self._exclude_from_mixture_pools(negative, positive)
+            negative_count = int(np.count_nonzero(negative))
+            positive_count = int(np.count_nonzero(positive))
+            largest_pool = max(negative_count, positive_count)
+            sample_size = panel.sample_size_input.value()
+            result["negative"], result["positive"] = sample_mixture_labels(
+                negative, positive, sample_size
+            )
+            sampled_negative = min(sample_size, negative_count)
+            sampled_positive = min(sample_size, positive_count)
+            counts = (
+                f"Selected / eligible   Positive: {sampled_positive:,} / {positive_count:,}   "
+                f"Negative: {sampled_negative:,} / {negative_count:,}\n"
+                f"Unlabeled by fit: {ambiguous:,}"
+            )
+            if unavailable:
+                counts += f"   Unavailable: {unavailable:,}"
+            if fit.reason:
+                message = fit.reason
+            elif not both_components:
+                message = "This probability cutoff must yield both positive and negative training labels."
+            elif not largest_pool:
+                message = "There are no available cells to sample after manual labels and exclusions."
+            elif (
+                (not sampled_positive and "positive" not in manual_labels)
+                or (not sampled_negative and "negative" not in manual_labels)
+            ):
+                message = "Manual labels and exclusions leave fewer than two training classes."
+            else:
+                can_apply = True
+                message = "Using these labels replaces generated labels and keeps manual labels."
+        if self.mixture_worker is not None:
+            message = "Measuring cells and fitting the distribution…"
+        if (
+            ready and key[1] != "all"
+            and any(state.get("nuclear_masks") is None for state in self.loaded_images)
+        ):
+            message += " Older masks use the legacy compartment buffer."
+        panel.status.setText(self.mixture_error or message)
+        panel.counts.setText(counts)
+        panel.counts.setVisible(bool(counts))
+        panel.preview.setEnabled(largest_pool > 0)
+        panel.update_sample_controls(largest_pool, largest_pool > 0 and not self.is_loading)
+        panel.apply_button.setEnabled(can_apply and not self.is_loading)
+
+    def start_mixture_fit(self):
+        if not self.mixture_panel.fit_button.isEnabled() or self.is_loading:
+            return
+        self.mixture_key = self._mixture_context_key()
+        self.mixture_result = None
+        self.mixture_error = ""
+        self.mixture_panel.distribution.set_fit(None)
+        try:
+            for state in self.loaded_images:
+                self._cell_centroid_cache(state)
+        except Exception as error:
+            self.mixture_fit_error(str(error))
+            return
+
+        channel_name, compartment, _ = self.mixture_key
+        worker = MixtureFitWorker(
+            self.loaded_images, channel_name, compartment,
+            buffer_pixels_from_slider(DEFAULT_INWARD_BUFFER_SLIDER_VALUE),
+        )
+        worker.signals.finished.connect(self.mixture_fit_finished)
+        worker.signals.error.connect(self.mixture_fit_error)
+        self.mixture_worker = worker
+        self.set_loading(True, "Fitting marker mixture across loaded images…")
+        self.update_display()
+        self.thread_pool.start(worker)
+
+    def mixture_fit_finished(self, result):
+        self.mixture_worker = None
+        if self.mixture_key == self._mixture_context_key():
+            self.mixture_result = result
+            self.mixture_panel.distribution.set_fit(result["fit"])
+        self.set_loading(False)
+        self.update_display()
+
+    def mixture_fit_error(self, message):
+        self.mixture_worker = None
+        self.mixture_error = f"Could not fit the distribution. {message}"
+        self.set_loading(False)
+        self.update_display()
+
+    def current_mixture_markers(self):
+        rect = self.current_overview_fov_rect()
+        result = self.mixture_result
+        if (
+            result is None or rect is None or not self.mixture_panel.preview.isChecked()
+            or self.mixture_key != self._mixture_context_key()
+        ):
+            return []
+        image = result["images"][self.current_image_index]
+        rows = fov_cell_rows(image, rect)
+        markers = []
+        for label in ("negative", "positive"):
+            calls = result[label][image["slice"]]
+            for row in rows[calls[rows]]:
+                markers.append({
+                    "x": float(image["x"][row] - rect[0]),
+                    "y": float(image["y"][row] - rect[1]),
+                    "label": label,
+                    "source": "mixture",
+                })
+        return markers
+
+    def apply_mixture_training_labels(self):
+        self.update_mixture_panel()
+        if not self.mixture_panel.apply_button.isEnabled() or self.active_tool != "mixture":
+            return
+        result = self.mixture_result
+        all_annotations = []
+        added = 0
+        for state, image in zip(self.loaded_images, result["images"], strict=True):
+            annotations = {
+                cell_id: annotation
+                for cell_id, annotation in state["annotations"].items()
+                if annotation.get("source") not in {"automated", "mixture"}
+            }
+            exclusions = state.get("automated_exclusions", set())
+            for label in ("negative", "positive"):
+                for row in np.flatnonzero(result[label][image["slice"]]):
+                    cell_id = str(image["cell_ids"][row])
+                    if cell_id in annotations or row in exclusions:
+                        continue
+                    annotations[cell_id] = {
+                        "cell_id": cell_id,
+                        "label": label,
+                        "centroid_x": float(image["x"][row]),
+                        "centroid_y": float(image["y"][row]),
+                        "row_index": int(row),
+                        "source": "mixture",
+                    }
+                    added += 1
+            all_annotations.append(annotations)
+
+        labels = {cell["label"] for annotations in all_annotations for cell in annotations.values()}
+        if labels != {"positive", "negative"}:
+            self.mixture_panel.status.setText(
+                "Manual labels and exclusions leave fewer than two training classes."
+            )
+            return
+
+        for state, annotations in zip(self.loaded_images, all_annotations, strict=True):
+            state["annotations"] = annotations
+        self.annotations = self.loaded_images[self.current_image_index]["annotations"]
+        self.training_navigation_indices = {"positive": -1, "negative": -1}
+        if not self.phenotype_name.text().strip():
+            self.phenotype_name.setText(self.channel_dropdown.currentText())
+        self.update_annotation_counts()
+        self.set_tool_mode("random_forest")
+        self.model_status_label.setText(
+            f"Added {added:,} mixture training labels. Click Train Model to fit the forest."
+        )
+
     def _phenotype_preview_button(self, reset_annotations):
         button = QPushButton("Preview Phenotyping on Current FOV")
         button.setToolTip(
@@ -5005,7 +5281,8 @@ class OrbitFOVViewer(QWidget):
                     continue
                 if update_annotations:
                     annotation["row_index"] = int(row_index)
-                    annotation["source"] = "manual"
+                    if annotation.get("source") != "mixture":
+                        annotation["source"] = "manual"
                 manual_training.append({
                     "image_index": image_index,
                     "row_index": int(row_index),
@@ -5165,10 +5442,8 @@ class OrbitFOVViewer(QWidget):
             return
         try:
             samples = self.automated_threshold_calibrations[self._automated_threshold_key()]
-            low, high = float(samples[0]), intensity_at_percentile(samples, 99.9)
-            display_range = low, high if high > low else float(samples[-1])
             dialog = TrainingLabelReviewDialog(
-                worker.image_states, worker.channel_name, request, display_range, parent=self
+                worker.image_states, worker.channel_name, request, samples, parent=self
             )
             try:
                 accepted = dialog.exec() == QDialog.Accepted
@@ -5905,7 +6180,7 @@ class OrbitFOVViewer(QWidget):
             QMessageBox.warning(self, "Could not import model", str(error))
 
     def new_project(self):
-        if self.automated_worker is not None:
+        if self.automated_worker is not None or self.mixture_worker is not None:
             return
         if self.loaded_images:
             choice = QMessageBox.question(
@@ -5961,6 +6236,7 @@ class OrbitFOVViewer(QWidget):
         self.threshold_histogram_request_id += 1
         self.threshold_histogram_timer.stop()
         self.project_path = None
+        self.mixture_panel.restore_settings({})
         self.training_navigation_indices = {"positive": -1, "negative": -1}
         self.phenotype_name.clear()
         self.threshold_intensity_slider.blockSignals(True)
@@ -6119,6 +6395,7 @@ class OrbitFOVViewer(QWidget):
                 "show_nuclear_segmentation": self.nuclear_segmentation_checkbox.isChecked(),
                 "show_overview": self.overview_checkbox.isChecked(),
                 "tool": self.active_tool,
+                "mixture": self.mixture_panel.settings(),
                 "quality_control_training_labels": self.automated_review_checkbox.isChecked(),
                 "segmenting": {
                     "tool": "cellpose_sam",
@@ -6328,7 +6605,7 @@ class OrbitFOVViewer(QWidget):
         return selected
 
     def open_project(self):
-        if self.automated_worker is not None:
+        if self.automated_worker is not None or self.mixture_worker is not None:
             return
         path, _ = QFileDialog.getOpenFileName(
             self, "Open ORBIT project", "", "ORBIT project (*.orbit.json *.json)"
@@ -6576,6 +6853,7 @@ class OrbitFOVViewer(QWidget):
             target_index = min(max(target_index, 0), len(self.loaded_images) - 1)
             self._refresh_image_carousel()
             self._activate_image(target_index)
+            self.mixture_panel.restore_settings(viewer.get("mixture", {}))
             self.set_tool_mode(viewer.get("tool", "automated"))
             self.project_path = str(Path(path).resolve())
             has_fov = self.current_x0 is not None and self.current_y0 is not None
@@ -6734,6 +7012,9 @@ class OrbitFOVViewer(QWidget):
             if self.active_tool == "threshold":
                 threshold_highlight = self.current_threshold_highlight()
                 annotation_markers = self.current_threshold_markers()
+            elif self.active_tool == "mixture":
+                threshold_highlight = None
+                annotation_markers = self.current_mixture_markers()
             elif automated_threshold_edit:
                 threshold_highlight = self.current_threshold_highlight()
                 annotation_markers = (

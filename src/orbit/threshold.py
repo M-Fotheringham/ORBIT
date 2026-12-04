@@ -88,6 +88,25 @@ def intensity_at_percentile(sorted_samples: np.ndarray, percentile: float) -> fl
     return (1 - fraction) * float(sorted_samples[low]) + fraction * float(sorted_samples[high])
 
 
+def percentile_at_intensity(sorted_samples: np.ndarray, intensity: float) -> float:
+    """Invert intensity_at_percentile, using the midpoint rank for equal values."""
+    left = int(np.searchsorted(sorted_samples, intensity, side="left"))
+    right = int(np.searchsorted(sorted_samples, intensity, side="right"))
+    count = len(sorted_samples)
+    if left == right:
+        if left == 0:
+            return 0.0
+        if left == count:
+            return 100.0
+        low, high = float(sorted_samples[left - 1]), float(sorted_samples[left])
+        rank = left - 1 + (intensity - low) / (high - low)
+    elif count == 1:
+        return 50.0
+    else:
+        rank = (left + right - 1) / 2
+    return 100 * rank / (count - 1)
+
+
 def intensity_threshold_from_range(
     intensity_range: tuple[float, float],
     slider_value: int,
